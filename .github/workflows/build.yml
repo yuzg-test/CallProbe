@@ -1,0 +1,52 @@
+name: Build unsigned iPhone IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Build for device
+        run: |
+          set -euo pipefail
+          xcodebuild -project CallProbe.xcodeproj -target CallProbe -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build" build
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          mkdir -p package/Payload
+          cp -R build/CallProbe.app package/Payload/
+          ls -la package/Payload/CallProbe.app | head -20
+          cd package
+          zip -r ../CallProbe-unsigned.ipa Payload
+          cd ..
+          ls -la CallProbe-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CallProbe-unsigned
+          path: CallProbe-unsigned.ipa
+          if-no-files-found: error
+      - name: Publish IPA to artifact branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/publish"
+          cp CallProbe-unsigned.ipa "$RUNNER_TEMP/publish/"
+          sha256sum CallProbe-unsigned.ipa | awk '{print $1}' > "$RUNNER_TEMP/publish/SHA256.txt"
+          printf '%s\n' "${GITHUB_SHA}" > "$RUNNER_TEMP/publish/COMMIT.txt"
+          cd "$RUNNER_TEMP/publish"
+          git init -q -b artifact
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -q -m "CallProbe unsigned IPA for ${GITHUB_SHA}"
+          git push --force "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" artifact
