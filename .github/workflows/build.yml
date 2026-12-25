@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           mkdir -p package/Payload
           cp -R build/CallProbe.app package/Payload/
-          ls -la package/Payload/CallProbe.app | head -20
+          ls -la package/Payload/CallProbe.app | head -30
           cd package
           zip -r ../CallProbe-unsigned.ipa Payload
           cd ..
