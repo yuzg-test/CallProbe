@@ -48,13 +48,13 @@ struct APIClient {
         }
 
         guard (200..<300).contains(http.statusCode) else {
-            log(method, path, status: http.statusCode, start: start)
+            log(method, path, status: String(http.statusCode), start: start)
             throw APIErrorParsing.parse(status: http.statusCode, data: data)
         }
 
         do {
             let value = try JSONDecoder().decode(T.self, from: data)
-            log(method, path, status: http.statusCode, start: start)
+            log(method, path, status: String(http.statusCode), start: start)
             return value
         } catch {
             log(method, path, status: "decode-failed", start: start)
