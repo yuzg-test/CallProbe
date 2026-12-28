@@ -168,6 +168,74 @@ struct ContentView: View {
     }
 }
 
-@main struct CallProbeApp: App {
-    var body: some Scene { WindowGroup { ContentView() } }
+// MARK: - 应用入口（阶段 1 接入边界）
+//
+// 后台模块只在这里接入：RootView 按启动状态选择激活页 / 状态页 / 原主界面。
+// ContentView（拨号、通话观察、音频注入）保持原样，仅在工具栏加一个后台入口按钮。
+// 后台请求失败时现有通话功能不受影响：DeviceStore 独立于 CallLog / 音频流程。
+
+@main
+struct CallProbeApp: App {
+    @StateObject private var store = DeviceStore()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(store)
+                .task { await store.bootstrap() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active: store.sceneDidBecomeActive()
+            case .inactive: store.sceneDidResignActive(background: false)
+            default: store.sceneDidResignActive(background: true)
+            }
+        }
+    }
+}
+
+/// 启动状态路由：loading → 判定占位；activationRequired → 激活页；其余 → 主界面（带状态入口）。
+struct RootView: View {
+    @EnvironmentObject private var store: DeviceStore
+
+    var body: some View {
+        switch store.stage {
+        case .loading:
+            NavigationStack {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在判定设备状态…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .navigationTitle("CallProbe")
+            }
+        case .activationRequired:
+            DeviceActivationView()
+        case .active, .disabled:
+            MainProbeView()
+        }
+    }
+}
+
+/// 主界面 = 原有通话观察测试 + 工具栏后台入口（外呼任务 / 设备状态）。ContentView 本体未改动。
+struct MainProbeView: View {
+    var body: some View {
+        ContentView()
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    NavigationLink {
+                        CallTaskView()
+                    } label: {
+                        Image(systemName: "phone.arrow.up.right")
+                    }
+                    NavigationLink {
+                        DeviceStatusView()
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                }
+            }
+    }
 }
