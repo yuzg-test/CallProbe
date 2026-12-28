@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 import CallKit
 import AVFoundation
-import AVAudioApplication
+import AVFAudio
 import Combine
 
 // MARK: - 队列状态

@@ -1,5 +1,5 @@
 import AVFoundation
-import AVAudioApplication
+import AVFAudio
 import UIKit
 import Combine
 
