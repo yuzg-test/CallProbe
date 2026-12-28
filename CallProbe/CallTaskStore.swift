@@ -62,7 +62,7 @@ final class CallTaskStore: ObservableObject {
     private var observerDelegate: CallObserverDelegate?
 
     private var runTask: Task<Void, Never>?
-    private var isRunning: Bool = false
+    private(set) var isRunning: Bool = false
 
     // 参数
     private let maxReportRetries = 3
@@ -75,8 +75,6 @@ final class CallTaskStore: ObservableObject {
     init() {}
 
     // MARK: - 对外状态
-
-    var isRunning: Bool { isRunning }
 
     var counts: (dialed: Int, connected: Int, unanswered: Int, failed: Int, skipped: Int, connectRate: Double) {
         let total = dialed

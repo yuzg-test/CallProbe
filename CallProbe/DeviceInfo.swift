@@ -7,10 +7,10 @@ import Foundation
 enum ServerDates {
     static func parse(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
-        for formatter in formatters {
+        for formatter in isoFormatters {
             if let date = formatter.date(from: raw) { return date }
         }
-        return nil
+        return plainFormatter.date(from: raw)
     }
 
     static func format(_ date: Date) -> String {
@@ -21,19 +21,22 @@ enum ServerDates {
         return formatter.string(from: date)
     }
 
-    private static let formatters: [DateFormatter] = {
+    private static let isoFormatters: [ISO8601DateFormatter] = {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
         let isoPlain = ISO8601DateFormatter()
         isoPlain.formatOptions = [.withInternetDateTime]
 
+        return [iso, isoPlain]
+    }()
+
+    private static let plainFormatter: DateFormatter = {
         let plain = DateFormatter()
         plain.dateFormat = "yyyy-MM-dd HH:mm:ss"
         plain.locale = Locale(identifier: "en_US_POSIX")
         plain.timeZone = TimeZone(secondsFromGMT: 0)
-
-        return [iso, isoPlain, plain]
+        return plain
     }()
 }
 
