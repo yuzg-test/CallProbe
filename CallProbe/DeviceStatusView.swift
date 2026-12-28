@@ -187,7 +187,7 @@ struct DeviceStatusView: View {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { path in
             let description: String
-            switch path.availableInterfaces.first?.interfaceType {
+            switch path.availableInterfaces.first?.type {
             case .wifi: description = "Wi-Fi"
             case .cellular: description = "蜂窝网络"
             default: description = path.status == .satisfied ? "其他网络" : "无网络"
