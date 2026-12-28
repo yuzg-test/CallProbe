@@ -166,7 +166,7 @@ final class CallTaskStore: ObservableObject {
             await prepareAudio()
 
             // 3. 拨号
-            let opened = openDial(phone: item.phone)
+            let opened = await openDial(phone: item.phone)
             if opened {
                 phase = .dialing
                 lastEvent = "拨号中，等待系统确认"
@@ -276,9 +276,9 @@ final class CallTaskStore: ObservableObject {
 
     // MARK: - 拨号
 
-    private func openDial(phone: String) -> Bool {
+    private func openDial(phone: String) async -> Bool {
         guard let url = Self.dialURL(for: phone, useShortcut: useShortcutDial) else { return false }
-        return UIApplication.shared.open(url)
+        return await UIApplication.shared.open(url)
     }
 
     /// 生成拨号 URL：tel: 或 shortcuts://run-shortcut
