@@ -34,6 +34,7 @@ final class CallLog: NSObject, ObservableObject, CXCallObserverDelegate {
 struct ContentView: View {
     @StateObject private var log = CallLog()
     @State private var number = ""
+    @FocusState private var numberFocused: Bool
     @State private var error = ""
     @State private var permission = "检查中"
     @State private var callAudioAvailable = false
@@ -42,6 +43,7 @@ struct ContentView: View {
     @State private var isPlaying = false
 
     private func requestCall() {
+        numberFocused = false
         let cleaned = number.filter { !$0.isWhitespace && $0 != "-" && $0 != "(" && $0 != ")" }
         guard cleaned.range(of: #"^\+?[0-9]{3,15}$"#, options: .regularExpression) != nil,
               let url = URL(string: "tel:" + cleaned) else {
@@ -130,7 +132,10 @@ struct ContentView: View {
             List {
                 Section(header: Text("单次测试")) {
                     Text("仅拨打本人控制或已获授权的号码。系统可能要求确认。")
-                    TextField("测试号码", text: $number).keyboardType(.phonePad).textContentType(.telephoneNumber)
+                    TextField("测试号码", text: $number)
+                        .keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
+                        .focused($numberFocused)
                     Button("请求系统拨号", action: requestCall)
                 }
                 Section(header: Text("通话音频测试")) {
@@ -176,7 +181,12 @@ struct ContentView: View {
                         Image(systemName: "server.rack")
                     }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { numberFocused = false }
+                }
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .task { await observeCallAudioAvailability() }
         .onAppear { refreshPermission() }
