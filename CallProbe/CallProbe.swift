@@ -85,8 +85,8 @@ struct ContentView: View {
     }
 
     @MainActor private func playBundledAudio() {
-        guard callAudioAvailable, injectionEnabled else {
-            error = "请先接通电话并启用通话音频。"
+        guard injectionEnabled else {
+            error = "请先启用「允许 App 音频进入通话」。"
             return
         }
         guard let url = Bundle.main.url(forResource: "Audrey from the Amazon", withExtension: "mp3") else {
@@ -143,12 +143,12 @@ struct ContentView: View {
                         get: { injectionEnabled },
                         set: { setInjection($0) }
                     ))
-                    .disabled(AVAudioApplication.shared.microphoneInjectionPermission != .granted || !callAudioAvailable)
+                    .disabled(AVAudioApplication.shared.microphoneInjectionPermission != .granted)
                     if isPlaying {
                         Button("停止测试音频", action: stopBundledAudio)
                     } else {
                         Button("播放内置 MP3 给通话双方", action: playBundledAudio)
-                            .disabled(!injectionEnabled || !callAudioAvailable)
+                            .disabled(!injectionEnabled)
                     }
                     Text("先在设置 → 辅助功能 → 音频与视觉 → 通话中添加音频，打开允许开关。接通测试电话后，授权并启用，再播放。")
                         .font(.footnote)
@@ -161,7 +161,22 @@ struct ContentView: View {
                         Text(entry).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                     }
                 }
-            }.navigationTitle("通话观察测试")
+            }
+            .navigationTitle("通话观察测试")
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    NavigationLink {
+                        CallTaskView()
+                    } label: {
+                        Image(systemName: "phone.arrow.up.right")
+                    }
+                    NavigationLink {
+                        DeviceStatusView()
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                }
+            }
         }
         .task { await observeCallAudioAvailability() }
         .onAppear { refreshPermission() }
@@ -223,19 +238,5 @@ struct RootView: View {
 struct MainProbeView: View {
     var body: some View {
         ContentView()
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    NavigationLink {
-                        CallTaskView()
-                    } label: {
-                        Image(systemName: "phone.arrow.up.right")
-                    }
-                    NavigationLink {
-                        DeviceStatusView()
-                    } label: {
-                        Image(systemName: "server.rack")
-                    }
-                }
-            }
     }
 }
