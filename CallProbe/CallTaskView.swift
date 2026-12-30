@@ -9,6 +9,7 @@ import UIKit
 struct CallTaskView: View {
     @EnvironmentObject private var store: DeviceStore
     @EnvironmentObject private var queue: CallTaskStore
+    @State private var showClearConfirm = false
 
     var body: some View {
         List {
@@ -48,6 +49,20 @@ struct CallTaskView: View {
                 }
             } header: {
                 Text("当前进度")
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    showClearConfirm = true
+                } label: {
+                    Label("清理本地缓存与待上报", systemImage: "trash")
+                }
+                .disabled(queue.cachedCount == 0 && queue.pendingReportCount == 0 && !queue.isRunning)
+                Text("清空本地缓存的号码与待上报结果并停止队列。App 冷启动时也会自动丢弃超过 15 分钟的旧缓存号码和超过 30 分钟的待上报结果，不会自动执行上次遗留的任务。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("清理")
             }
 
             Section {
@@ -110,6 +125,12 @@ struct CallTaskView: View {
         }
         .navigationTitle("自动外呼任务")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("清理本地缓存？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button("清理", role: .destructive) { queue.clearLocalCache() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空 \(queue.cachedCount) 条缓存号码和 \(queue.pendingReportCount) 条待上报结果，并停止队列。")
+        }
         .onAppear { queue.autoStartIfNeeded() }
         .onChange(of: store.stage) { _, newStage in
             if newStage == .active { queue.autoStartIfNeeded() }
@@ -204,6 +225,7 @@ struct CallTaskView: View {
 // MARK: - 快捷指令页（后台发布 → App 拉取 → 文件下载导入 / iCloud 链接导入）
 
 struct ShortcutListView: View {
+    @EnvironmentObject private var store: DeviceStore
     @EnvironmentObject private var sms: SmsPollingService
     @State private var items: [DeviceShortcutItem] = []
     @State private var loading = false
@@ -221,6 +243,16 @@ struct ShortcutListView: View {
 
     var body: some View {
         List {
+            Section {
+                infoRow("本机设备编号", store.record?.deviceId ?? "—")
+                Text("本 App 已提供原生动作「短信上报」，无需再在快捷指令里拼接 URL、Token 或设备编号（上报时自动携带本机设备编号）：")
+                Text("1. 打开系统「快捷指令」App → 自动化 → + → 选「信息」（收到信息时）。\n2. 运行方式选「立即运行」；iOS 26 在自动化详情里打开「锁屏时允许运行」。\n3. 添加动作：搜索「短信上报」（CallProbe）→ 「号码」选快捷指令输入的「发件人」，「正文」选快捷指令输入的「内容」。\n4. 保存。收到短信后 App 会在后台直接上报，不需要打开本 App。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("收短信自动上报（推荐用 App 动作「短信上报」）")
+            }
+
             Section {
                 if loading && items.isEmpty {
                     HStack(spacing: 8) {
@@ -252,7 +284,7 @@ struct ShortcutListView: View {
             } header: {
                 Text("短信发送（每 5 秒领取待发短信，经 SendSMS 快捷指令发出）")
             } footer: {
-                Text("收短信由「快捷指令 → 自动化 → 收到信息」上报后台（见使用说明）；后台的人工回复与自动问候进入待发队列后，由本页轮询通过 SendSMS 快捷指令发出。")
+                Text("后台的人工回复与自动问候进入待发队列后，由本页轮询通过 SendSMS 快捷指令发出；超过 30 分钟仍未发出的旧消息会自动放弃，不会在打开 App 时补发。收短信建议直接用上方 App 动作「短信上报」。")
             }
 
             Section {

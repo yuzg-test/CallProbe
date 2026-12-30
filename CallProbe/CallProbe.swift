@@ -128,8 +128,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationView {
-            List {
+        List {
                 Section(header: Text("单次测试")) {
                     Text("仅拨打本人控制或已获授权的号码。系统可能要求确认。")
                     TextField("测试号码", text: $number)
@@ -180,19 +179,13 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "link.circle")
                     }
-                    NavigationLink {
-                        DeviceStatusView()
-                    } label: {
-                        Image(systemName: "server.rack")
-                    }
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("完成") { numberFocused = false }
                 }
             }
-            .scrollDismissesKeyboard(.interactively)
-        }
+        .scrollDismissesKeyboard(.interactively)
         .task { await observeCallAudioAvailability() }
         .onAppear { refreshPermission() }
     }
@@ -262,14 +255,37 @@ struct RootView: View {
         case .activationRequired:
             DeviceActivationView()
         case .active, .disabled:
-            MainProbeView()
+            HomeView()
         }
     }
 }
 
-/// 主界面 = 原有通话观察测试 + 工具栏后台入口（外呼任务 / 设备状态）。ContentView 本体未改动。
-struct MainProbeView: View {
+/// 主界面：默认进入「设备状态」页；工具栏提供 自动外呼任务 / 快捷指令 / 通话观察测试 入口。
+/// 注意：状态页本身不主动拉起任何队列，避免一打开 App 就执行遗留任务。
+struct HomeView: View {
     var body: some View {
-        ContentView()
+        NavigationView {
+            DeviceStatusView()
+                .toolbar {
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        NavigationLink {
+                            CallTaskView()
+                        } label: {
+                            Image(systemName: "phone.arrow.up.right")
+                        }
+                        NavigationLink {
+                            ShortcutListView()
+                        } label: {
+                            Image(systemName: "link.circle")
+                        }
+                        NavigationLink {
+                            ContentView()
+                        } label: {
+                            Image(systemName: "waveform")
+                        }
+                    }
+                }
+        }
+        .navigationViewStyle(.stack)
     }
 }

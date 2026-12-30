@@ -98,18 +98,41 @@ final class CallTaskStore: ObservableObject {
     private static let standbyKey = "callTask.standbyEnabled"
     private static let cacheKey = "callTask.cachedItems"
     private static let pendingKey = "callTask.pendingReports"
+    private static let cacheSavedAtKey = "callTask.cacheSavedAt"
+    /// 冷启动时允许沿用的缓存号码最长时间（后台租约基础 600 秒，留 5 分钟余量）
+    private let cacheMaxAge: TimeInterval = 15 * 60
+    /// 待上报结果最长保留时间，超过后自动丢弃（租约早已过期，补报也会被后台拒绝）
+    private let pendingMaxAge: TimeInterval = 30 * 60
 
     private var injectedThisCall = false
 
     init() {
         standbyEnabled = UserDefaults.standard.bool(forKey: Self.standbyKey)
+        let now = Date()
+        // 冷启动不执行上一次会话遗留的旧任务：超过有效期的缓存号码与待上报结果直接丢弃
         if let data = UserDefaults.standard.data(forKey: Self.cacheKey),
-           let items = try? JSONDecoder().decode([DeviceTaskItem].self, from: data) {
-            cachedItems = items
+           let items = try? JSONDecoder().decode([DeviceTaskItem].self, from: data), !items.isEmpty {
+            let savedAt = UserDefaults.standard.object(forKey: Self.cacheSavedAtKey) as? Date ?? .distantPast
+            if savedAt != .distantPast && now.timeIntervalSince(savedAt) <= cacheMaxAge {
+                cachedItems = items
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+                UserDefaults.standard.removeObject(forKey: Self.cacheSavedAtKey)
+                addLog("已自动清除遗留的旧缓存号码 \(items.count) 条")
+            }
         }
         if let data = UserDefaults.standard.data(forKey: Self.pendingKey),
-           let reports = try? JSONDecoder().decode([PendingCallReport].self, from: data) {
-            pendingReports = reports
+           let reports = try? JSONDecoder().decode([PendingCallReport].self, from: data), !reports.isEmpty {
+            let kept = reports.filter { now.timeIntervalSince($0.startedAt) <= pendingMaxAge }
+            pendingReports = kept
+            if kept.count != reports.count {
+                addLog("已自动清除过期待上报结果 \(reports.count - kept.count) 条")
+                if kept.isEmpty {
+                    UserDefaults.standard.removeObject(forKey: Self.pendingKey)
+                } else if let encoded = try? JSONEncoder().encode(kept) {
+                    UserDefaults.standard.set(encoded, forKey: Self.pendingKey)
+                }
+            }
         }
         cachedCount = cachedItems.count
         pendingReportCount = pendingReports.count
@@ -197,6 +220,20 @@ final class CallTaskStore: ObservableObject {
         phase = .stopped
         currentItem = nil
         audioStatus = "default"
+    }
+
+    /// 手动清理：停止队列并清空本地缓存号码与待上报结果（不撤回已上报数据；服务端未完成的号码租约到期后会重新分配）。
+    func clearLocalCache() {
+        if isRunning { stop() }
+        let cached = cachedItems.count
+        let pending = pendingReports.count
+        cachedItems.removeAll()
+        pendingReports.removeAll()
+        persistCache()
+        persistPending()
+        lastError = nil
+        lastEvent = "已清理本地缓存"
+        addLog("手动清理：缓存号码 \(cached) 条、待上报结果 \(pending) 条")
     }
 
     // MARK: - 主循环
@@ -351,8 +388,10 @@ final class CallTaskStore: ObservableObject {
         cachedCount = cachedItems.count
         if cachedItems.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+            UserDefaults.standard.removeObject(forKey: Self.cacheSavedAtKey)
         } else if let data = try? JSONEncoder().encode(cachedItems) {
             UserDefaults.standard.set(data, forKey: Self.cacheKey)
+            UserDefaults.standard.set(Date(), forKey: Self.cacheSavedAtKey)
         }
     }
 
@@ -714,7 +753,17 @@ final class SmsPollingService: ObservableObject {
         }
     }
 
+    /// 待发短信超过该时长仍未发出则直接回执 failed，避免一打开 App 就把昨天遗留的旧消息全部发出。
+    private let staleSmsSeconds: TimeInterval = 30 * 60
+
     private func send(_ item: DeviceSmsItem) async {
+        // 过期旧消息自动放弃（后台 createdAt 为 UTC "yyyy-MM-dd HH:mm:ss"）
+        if let raw = item.createdAt, let created = ServerDates.parse(raw),
+           Date().timeIntervalSince(created) > staleSmsSeconds {
+            await report(item: item, status: "failed", error: "超过 30 分钟未发送，已自动放弃")
+            lastEvent = "自动放弃过期短信 → \(item.phone)"
+            return
+        }
         let payload = ["phone": item.phone, "content": item.content]
         let jsonData = (try? JSONEncoder().encode(payload)) ?? Data()
         let json = String(data: jsonData, encoding: .utf8) ?? "{}"
