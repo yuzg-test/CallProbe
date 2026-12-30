@@ -82,18 +82,20 @@ struct ReportSMSIntent: AppIntent {
     static var description = IntentDescription("把收到的短信上报到后台（自动携带本机设备编号）。")
     static var openAppWhenRun: Bool = false
 
+    // 可选类型：系统不会在自动化运行时弹窗索要参数；
+    // 若值缺失则在 perform 里返回「上报失败：…」，不阻塞自动化。
     @Parameter(title: "号码")
-    var phone: String
+    var phone: String?
 
     @Parameter(title: "正文")
-    var content: String
+    var content: String?
 
     static var parameterSummary: some ParameterSummary {
         Summary("上报短信 \(\.$phone) \(\.$content)")
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let result = await SmsInboundReporter.report(phone: phone, content: content)
+        let result = await SmsInboundReporter.report(phone: phone ?? "", content: content ?? "")
         return .result(value: result)
     }
 }
