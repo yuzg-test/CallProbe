@@ -190,12 +190,13 @@ struct DeviceSmsAPI {
     }
 
     /// 领取本设备待发短信（设备通道未启用时返回空列表）。
-    func claim(limit: Int = 10) async throws -> DeviceSmsClaimResponse {
+    func claim(limit: Int = 1) async throws -> DeviceSmsClaimResponse {
         try await client.send(
             DeviceSmsClaimResponse.self,
             method: .post,
             path: "api/v1/devices/sms/claim",
-            bearer: try deviceToken()
+            bearer: try deviceToken(),
+            query: [URLQueryItem(name: "limit", value: String(max(1, min(50, limit))))]
         )
     }
 

@@ -702,14 +702,41 @@ extension CallTaskStore {
 final class SmsPollingService: ObservableObject {
     @Published private(set) var lastEvent: String = "未启动"
     @Published private(set) var totalSent: Int = 0
+    /// 是否自动领取并发送后台待发短信（默认开启，可在「快捷指令」页关闭）。
+    @Published private(set) var autoSendEnabled: Bool = true
 
     private let api = DeviceSmsAPI()
     private var loopTask: Task<Void, Never>?
     private var active = false
     private let interval: TimeInterval = 5
+    private static let autoSendKey = "sms.autoSendEnabled"
+    /// 每次只领 1 条：调起 SendSMS 快捷指令会切到别的 App，多领的会积压在租约里，下次打开 App 又重复发。
+    private let claimLimit = 1
+
+    init() {
+        if UserDefaults.standard.object(forKey: Self.autoSendKey) != nil {
+            autoSendEnabled = UserDefaults.standard.bool(forKey: Self.autoSendKey)
+        }
+    }
+
+    func setAutoSendEnabled(_ enabled: Bool) {
+        guard autoSendEnabled != enabled else { return }
+        autoSendEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoSendKey)
+        if enabled {
+            start()
+        } else {
+            stop()
+            lastEvent = "已关闭自动发送（可在本页重新开启）"
+        }
+    }
 
     func start() {
         guard loopTask == nil else { return }
+        guard autoSendEnabled else {
+            lastEvent = "已关闭自动发送（可在本页重新开启）"
+            return
+        }
         guard DeviceKeychain.loadRecord()?.deviceToken != nil else {
             lastEvent = "设备未激活"
             return
@@ -737,7 +764,7 @@ final class SmsPollingService: ObservableObject {
 
     private func pollOnce() async {
         do {
-            let resp = try await api.claim()
+            let resp = try await api.claim(limit: claimLimit)
             if resp.items.isEmpty { return }
             lastEvent = "领取到 \(resp.items.count) 条待发短信"
             for item in resp.items {
@@ -778,6 +805,9 @@ final class SmsPollingService: ObservableObject {
             await report(item: item, status: "failed", error: "无法生成 SendSMS 链接")
             return
         }
+        // 调起 SendSMS 会切到快捷指令 App，本 App 随即进入后台；
+        // 申请后台执行时间，确保回执能发出去（否则消息停在 queued，下次打开 App 又会重发）。
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "CallProbe.SendSMS") {}
         let opened = await UIApplication.shared.open(url)
         if opened {
             await report(item: item, status: "sent", error: nil)
@@ -786,17 +816,26 @@ final class SmsPollingService: ObservableObject {
         } else {
             await report(item: item, status: "failed", error: "无法打开 SendSMS 快捷指令")
         }
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+        }
     }
 
+    /// 回执放到 detached task：即使轮询循环因进入后台被取消，回执请求也能发完，避免同一消息被反复下发。
     private func report(item: DeviceSmsItem, status: String, error: String?) async {
-        do {
-            _ = try await api.report(id: item.id, status: status, error: error)
-        } catch {
-            if let apiError = error as? APIError {
-                lastEvent = "短信回执失败：\(apiError.message)"
-            } else {
-                lastEvent = "短信回执失败：\(error.localizedDescription)"
+        let api = self.api
+        let id = item.id
+        let failure: String? = await Task.detached(priority: .utility) { () -> String? in
+            do {
+                _ = try await api.report(id: id, status: status, error: error)
+                return nil
+            } catch {
+                if let apiError = error as? APIError { return apiError.message }
+                return error.localizedDescription
             }
+        }.value
+        if let failure {
+            lastEvent = "短信回执失败：\(failure)"
         }
     }
 }

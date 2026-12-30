@@ -279,12 +279,16 @@ struct ShortcutListView: View {
             }
 
             Section {
+                Toggle("自动发送待发短信", isOn: Binding(
+                    get: { sms.autoSendEnabled },
+                    set: { sms.setAutoSendEnabled($0) }
+                ))
                 infoRow("短信发送轮询", sms.lastEvent)
                 infoRow("本次已发出", "\(sms.totalSent) 条")
             } header: {
-                Text("短信发送（每 5 秒领取待发短信，经 SendSMS 快捷指令发出）")
+                Text("短信发送（每 5 秒领取 1 条待发短信，经 SendSMS 快捷指令发出）")
             } footer: {
-                Text("后台的人工回复与自动问候进入待发队列后，由本页轮询通过 SendSMS 快捷指令发出；超过 30 分钟仍未发出的旧消息会自动放弃，不会在打开 App 时补发。收短信建议直接用上方 App 动作「短信上报」。")
+                Text("后台人工回复与自动问候进入待发队列后，由本页轮询通过 SendSMS 快捷指令发出；每次只领 1 条，发出后立即回执，不会重复下发。关闭上面的开关可暂停自动发送。收短信建议直接用上方 App 动作「短信上报」。")
             }
 
             Section {

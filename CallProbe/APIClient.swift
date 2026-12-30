@@ -17,9 +17,15 @@ struct APIClient {
         method: Method,
         path: String,
         body: Encodable? = nil,
-        bearer: String? = nil
+        bearer: String? = nil,
+        query: [URLQueryItem] = []
     ) async throws -> T {
-        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        var url = baseURL.appendingPathComponent(path)
+        if !query.isEmpty, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.queryItems = query
+            if let built = comps.url { url = built }
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = method.rawValue
         request.timeoutInterval = timeout
         if let bearer, !bearer.isEmpty {
