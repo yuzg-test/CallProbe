@@ -176,6 +176,11 @@ struct ContentView: View {
                         Image(systemName: "phone.arrow.up.right")
                     }
                     NavigationLink {
+                        ShortcutListView()
+                    } label: {
+                        Image(systemName: "link.circle")
+                    }
+                    NavigationLink {
                         DeviceStatusView()
                     } label: {
                         Image(systemName: "server.rack")
@@ -202,19 +207,36 @@ struct ContentView: View {
 @main
 struct CallProbeApp: App {
     @StateObject private var store = DeviceStore()
+    @StateObject private var queue = CallTaskStore()
+    @StateObject private var sms = SmsPollingService()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(store)
+                .environmentObject(queue)
+                .environmentObject(sms)
                 .task { await store.bootstrap() }
+                .onChange(of: store.stage) { _, newStage in
+                    if newStage == .active {
+                        queue.autoStartIfNeeded()
+                        sms.start()
+                    }
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .active: store.sceneDidBecomeActive()
-            case .inactive: store.sceneDidResignActive(background: false)
-            default: store.sceneDidResignActive(background: true)
+            case .active:
+                store.sceneDidBecomeActive()
+                queue.autoStartIfNeeded()
+                sms.start()
+            case .inactive:
+                store.sceneDidResignActive(background: false)
+            default:
+                queue.suspendForBackground()
+                sms.stop()
+                store.sceneDidResignActive(background: true)
             }
         }
     }

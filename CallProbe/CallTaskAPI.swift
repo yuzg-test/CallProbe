@@ -12,7 +12,7 @@ import Foundation
 //   useShortcutDial / injectionMp3Name / injectionAudioSha256。后台未下发时 App 使用默认值。
 
 /// 领取到的单个待拨号码。
-struct DeviceTaskItem: Decodable, Equatable {
+struct DeviceTaskItem: Codable, Equatable {
     let id: Int
     let taskId: Int
     let taskName: String
@@ -40,7 +40,7 @@ enum DeviceCallResult: String {
 }
 
 /// 后台下发的任务级配置（next 响应可选字段）。
-struct DeviceTaskConfig: Decodable {
+struct DeviceTaskConfig: Codable {
     let dialIntervalSeconds: Double?
     let autoInjectAudio: Bool?
     let useShortcutDial: Bool?
@@ -54,10 +54,19 @@ struct DeviceTaskConfig: Decodable {
 }
 
 /// POST /api/v1/devices/call-tasks/next 响应体。
+/// 新版后台按任务 batchSize 一次返回多条（items）；旧版只返回 item，这里做兼容。
 struct DeviceNextTaskResponse: Decodable {
     let item: DeviceTaskItem?
+    let items: [DeviceTaskItem]?
     let reason: String?
     let config: DeviceTaskConfig?
+
+    /// 本次领取到的全部号码（优先 items，其次兼容旧版单条 item）。
+    var claimedItems: [DeviceTaskItem] {
+        if let items, !items.isEmpty { return items }
+        if let item { return [item] }
+        return []
+    }
 
     /// 停止原因的中文说明。
     static func reasonLabel(_ reason: String?) -> String {
@@ -141,5 +150,126 @@ struct DeviceCallTaskAPI {
             body: body,
             bearer: try deviceToken()
         )
+    }
+}
+
+// MARK: - 设备短信队列 DTO（App 轮询发短信：claim → SendSMS 快捷指令 → result）
+
+struct DeviceSmsItem: Decodable, Identifiable {
+    let id: Int
+    let phone: String
+    let content: String
+    let createdAt: String?
+}
+
+struct DeviceSmsClaimResponse: Decodable {
+    let items: [DeviceSmsItem]
+    let count: Int
+}
+
+struct DeviceSmsResultRequest: Encodable {
+    let status: String
+    let error: String?
+}
+
+struct DeviceSmsResultResponse: Decodable {
+    let ok: Bool
+    let id: Int
+    let status: String
+    let error: String?
+}
+
+struct DeviceSmsAPI {
+    var client: APIClient = APIClient()
+
+    private func deviceToken() throws -> String {
+        guard let token = DeviceKeychain.loadRecord()?.deviceToken, !token.isEmpty else {
+            throw APIError.connection
+        }
+        return token
+    }
+
+    /// 领取本设备待发短信（设备通道未启用时返回空列表）。
+    func claim(limit: Int = 10) async throws -> DeviceSmsClaimResponse {
+        try await client.send(
+            DeviceSmsClaimResponse.self,
+            method: .post,
+            path: "api/v1/devices/sms/claim",
+            bearer: try deviceToken()
+        )
+    }
+
+    func report(id: Int, status: String, error: String?) async throws -> DeviceSmsResultResponse {
+        try await client.send(
+            DeviceSmsResultResponse.self,
+            method: .post,
+            path: "api/v1/devices/sms/\(id)/result",
+            body: DeviceSmsResultRequest(status: status, error: error),
+            bearer: try deviceToken()
+        )
+    }
+}
+
+// MARK: - 快捷指令 DTO（后台发布的 Dial / SendSMS 等）
+
+struct DeviceShortcutItem: Decodable, Identifiable, Equatable {
+    let id: Int
+    let name: String
+    let title: String
+    let description: String?
+    let icloudUrl: String?
+    let hasFile: Bool
+    let fileName: String?
+    let fileSize: Int
+    let sha256: String?
+    let version: Int
+    let updatedAt: String?
+}
+
+struct DeviceShortcutListResponse: Decodable {
+    let items: [DeviceShortcutItem]
+    let total: Int
+}
+
+struct DeviceShortcutAPI {
+    var client: APIClient = APIClient()
+
+    private func deviceToken() throws -> String {
+        guard let token = DeviceKeychain.loadRecord()?.deviceToken, !token.isEmpty else {
+            throw APIError.connection
+        }
+        return token
+    }
+
+    func list() async throws -> [DeviceShortcutItem] {
+        let resp: DeviceShortcutListResponse = try await client.send(
+            DeviceShortcutListResponse.self,
+            method: .get,
+            path: "api/v1/devices/shortcuts",
+            bearer: try deviceToken()
+        )
+        return resp.items
+    }
+
+    /// 下载 .shortcut 文件内容（设备 Token）。
+    func downloadFile(id: Int) async throws -> Data {
+        let url = APIConfig.baseURL.appendingPathComponent("api/v1/devices/shortcuts/\(id)/file")
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = APIConfig.timeout
+        request.setValue("Bearer \(try deviceToken())", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw APIError.connection
+            }
+            return data
+        } catch let error as URLError where error.code == .timedOut {
+            throw APIError.timeout
+        } catch let error as APIError {
+            throw error
+        } catch {
+            throw APIError.connection
+        }
     }
 }
