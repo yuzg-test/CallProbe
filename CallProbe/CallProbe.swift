@@ -234,7 +234,8 @@ struct CallProbeApp: App {
             case .inactive:
                 store.sceneDidResignActive(background: false)
             default:
-                queue.suspendForBackground()
+                // 注意：拨号后系统电话 App 在前台，本 App 会进入后台并被系统挂起。
+                // 不要在这里取消外呼队列，否则通话结束后无法继续跟踪与回传；回到前台后循环会自动续跑。
                 sms.stop()
                 store.sceneDidResignActive(background: true)
             }
