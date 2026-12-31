@@ -53,6 +53,8 @@ final class CallTaskStore: ObservableObject {
     // 本地缓存与待上报计数（供界面展示）
     @Published private(set) var cachedCount: Int = 0
     @Published private(set) var pendingReportCount: Int = 0
+    /// 本次会话已成功回传后台的结果条数（含离线待上报补报成功的）。
+    @Published private(set) var reportedCount: Int = 0
 
     // 后台下发的配置
     @Published private(set) var dialIntervalSeconds: Double = 1.2
@@ -107,8 +109,16 @@ final class CallTaskStore: ObservableObject {
     private let pendingMaxAge: TimeInterval = 30 * 60
 
     private var injectedThisCall = false
+    /// 接通后播放注入音频的重试任务（不阻塞通话状态跟踪）
+    private var injectionTask: Task<Void, Never>?
+    private var injectionGeneration = 0
+    /// 当前跟踪中的系统通话 UUID（用于回前台时确认通话仍在进行）
+    private var activeCallUUID: UUID?
 
     init() {
+        injector.eventLogger = { [weak self] text in
+            self?.addLog(text)
+        }
         standbyEnabled = UserDefaults.standard.bool(forKey: Self.standbyKey)
         let now = Date()
         // 冷启动不执行上一次会话遗留的旧任务：超过有效期的缓存号码与待上报结果直接丢弃
@@ -224,6 +234,8 @@ final class CallTaskStore: ObservableObject {
         phase = .stopped
         currentItem = nil
         audioStatus = "default"
+        cancelInjection()
+        injectedThisCall = false
         injector.stopBundledAudio()
         injector.setInjection(false)
         injector.stopKeepAlive()
@@ -250,6 +262,7 @@ final class CallTaskStore: ObservableObject {
         defer {
             // 队列真正退出（非手动停止路径，例如认证失败/无任务自动停止）时释放音频与保活
             if !isRunning {
+                cancelInjection()
                 injector.stopBundledAudio()
                 injector.setInjection(false)
                 injector.stopKeepAlive()
@@ -463,16 +476,51 @@ final class CallTaskStore: ObservableObject {
         }
     }
 
-    /// 通话接通后播放注入音频：
+    /// 通话接通后播放注入音频（后台重试，不阻塞通话状态跟踪）。
+    private func beginInjection(itemId: Int) {
+        guard autoInjectAudio, injectionTask == nil else { return }
+        if !injector.injectionEnabled { injector.setInjection(true) }
+        injectionGeneration += 1
+        let gen = injectionGeneration
+        injectionTask = Task { [weak self] in
+            await self?.startInjectionIfNeeded(itemId: itemId)
+            guard let self, self.injectionGeneration == gen else { return }
+            self.injectionTask = nil
+        }
+    }
+
+    private func cancelInjection() {
+        injectionGeneration += 1
+        injectionTask?.cancel()
+        injectionTask = nil
+    }
+
+    /// App 回到前台时调用：恢复被系统中断的音频会话/保活；若正在通话且注入音频还没播起来，再试一次。
+    func resumeInjectionIfNeeded() {
+        injector.resumeIfNeeded()
+        guard phase == .inCall, autoInjectAudio, !injectedThisCall, injectionTask == nil else { return }
+        // 确认该通电话确实还在接通中（App 被挂起期间挂断的情况不要误播）
+        guard let uuid = activeCallUUID,
+              let call = callObserver?.calls.first(where: { $0.uuid == uuid }),
+              call.hasConnected, !call.hasEnded else { return }
+        let itemId = currentItem?.id ?? 0
+        addLog("回到前台，重试播放注入音频")
+        beginInjection(itemId: itemId)
+    }
+
+    /// 播放注入音频：
     /// - 指定了音频文件：播放本地缓存文件；未就绪则跳过注入（不播内置，避免播错内容）。
     /// - 未指定：播放内置默认音频。
-    /// 第一次未播起来时（刚接通能力尚未就绪）0.4 秒后重开注入再试一次。
+    /// 接通瞬间系统可能还在切换音频路由/会话被中断，最多重试约 6 秒（每 0.5 秒一次）。
     private func startInjectionIfNeeded(itemId: Int) async {
-        for attempt in 0..<2 {
+        let maxAttempts = 12
+        for attempt in 0..<maxAttempts {
+            if Task.isCancelled { return }
             if attempt > 0 {
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                injector.setInjection(true)
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
             }
+            injector.setInjection(true)
             if let name = injectionMp3Name, !name.isEmpty {
                 guard let url = AudioLibrary.shared.cachedURL(name: name, sha256: injectionAudioSha256) else {
                     addLog("#\(itemId) 音频未就绪，跳过注入")
@@ -485,7 +533,7 @@ final class CallTaskStore: ObservableObject {
             if injector.isPlaying {
                 injectedThisCall = true
                 let label = (injectionMp3Name?.isEmpty == false) ? (injectionMp3Name ?? "") : "内置音频"
-                addLog("#\(itemId) 自动注入：播放 \(label)" + (attempt > 0 ? "（重试后成功）" : ""))
+                addLog("#\(itemId) 自动注入：播放 \(label)" + (attempt > 0 ? "（第 \(attempt + 1) 次尝试成功）" : ""))
                 return
             }
         }
@@ -540,14 +588,14 @@ final class CallTaskStore: ObservableObject {
             if trackedId == nil {
                 if let call = Self.callSignal(observer, baseline: baseline) {
                     trackedId = call.uuid
+                    activeCallUUID = call.uuid
                     if call.hasConnected {
                         connectedAt = Date()
                         phase = .inCall
                         lastEvent = "已接通"
                         addLog("#\(itemId) 已接通")
                         if autoInjectAudio {
-                            if !injector.injectionEnabled { injector.setInjection(true) }
-                            await startInjectionIfNeeded(itemId: itemId)
+                            beginInjection(itemId: itemId)
                         }
                     } else if call.hasEnded {
                         finish(.unanswered, reason: "通话结束（未接通）")
@@ -566,8 +614,7 @@ final class CallTaskStore: ObservableObject {
                     lastEvent = "已接通"
                     addLog("#\(itemId) 已接通")
                     if autoInjectAudio {
-                        if !injector.injectionEnabled { injector.setInjection(true) }
-                        await startInjectionIfNeeded(itemId: itemId)
+                        beginInjection(itemId: itemId)
                     }
                 }
                 if call.hasEnded {
@@ -602,6 +649,8 @@ final class CallTaskStore: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(trackInterval * 1_000_000_000))
         }
 
+        cancelInjection()
+        activeCallUUID = nil
         callObserver = nil
         observerDelegate = nil
 
@@ -647,6 +696,7 @@ final class CallTaskStore: ObservableObject {
                     note: outcome.detail,
                     startedAt: startedAt
                 )
+                reportedCount += 1
                 addLog("#\(item.seq) 结果已回传：\(outcome.result.rawValue)" + (attempt > 1 ? "（第 \(attempt) 次尝试）" : ""))
                 lastError = nil
                 return true
@@ -720,6 +770,7 @@ final class CallTaskStore: ObservableObject {
                     note: report.note,
                     startedAt: report.startedAt
                 )
+                reportedCount += 1
                 addLog("待上报已补报：\(report.itemId)")
             } catch {
                 if let apiError = error as? APIError {

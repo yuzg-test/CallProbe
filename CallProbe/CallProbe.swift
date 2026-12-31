@@ -222,6 +222,7 @@ struct CallProbeApp: App {
             switch phase {
             case .active:
                 store.sceneDidBecomeActive()
+                queue.resumeInjectionIfNeeded()
                 queue.autoStartIfNeeded()
                 queue.flushPendingIfNeeded()
                 sms.start()

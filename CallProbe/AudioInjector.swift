@@ -17,6 +17,8 @@ import Combine
 /// - Info.plist 已声明 UIBackgroundModes = audio，这里用 .playback（可混音）+ setActive(true) 配置会话。
 /// - 队列运行期间循环播放一段静音音频（startKeepAlive），系统不会挂起本 App：
 ///   拨号后系统电话界面在前台时，CXCallObserver 仍能持续跟踪、接通后能播放注入音频、挂断后能回传并拨下一个。
+/// - 系统电话/通话接管音频时会中断本 App 的音频会话（interruption .began）：此时立即申请后台任务时间并
+///   循环尝试重新激活会话、续播保活与注入音频，避免 App 在通话期间被系统挂起（挂起后要等人工切回前台才会恢复）。
 @MainActor
 final class AudioInjector: ObservableObject {
     static let shared = AudioInjector()
@@ -28,13 +30,28 @@ final class AudioInjector: ObservableObject {
     /// 当前播放的音频名称：任务音频文件名，或「内置默认」；未播放时为 nil。
     @Published private(set) var playingName: String?
 
+    /// 供外呼队列写入事件日志。
+    var eventLogger: ((String) -> Void)?
+
     private var player: AVAudioPlayer?
+    private var playerDelegate: InjectionPlayerDelegate?
     private var keepAlivePlayer: AVAudioPlayer?
     private var capabilitiesObservation: NSObjectProtocol?
     private var interruptionObservation: NSObjectProtocol?
     /// 是否处于「队列运行期间」：为 true 时即使被中断也要恢复静音保活播放。
     private var keepAliveRequested = false
     private var sessionConfigured = false
+
+    // 注入音频「应该正在播放」：被系统中断后自动续播；自然播完由 delegate 清掉。
+    private var wantsInjectionPlayback = false
+    private var injectionURL: URL?
+    private var injectionLabel: String?
+
+    // 中断恢复
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var recoveryAttempts = 0
+    private var recovering = false
 
     /// 注入音频是否正在播放。
     var isPlaying: Bool { player?.isPlaying == true }
@@ -44,6 +61,10 @@ final class AudioInjector: ObservableObject {
         observeCapabilities()
         observeInterruptions()
         refreshPermission()
+    }
+
+    private func logEvent(_ text: String) {
+        eventLogger?(text)
     }
 
     // MARK: - 音频会话
@@ -106,6 +127,10 @@ final class AudioInjector: ObservableObject {
                 guard let self else { return }
                 self.callAudioAvailable = available
                 if available {
+                    // 通话建立 / 能力可用：确保会话、保活与注入音频都处于激活状态
+                    if self.keepAliveRequested || self.wantsInjectionPlayback || self.injectionEnabled {
+                        self.attemptResumeAudio()
+                    }
                     if self.isPlaying {
                         self.playerState = "playing"
                     } else {
@@ -126,19 +151,115 @@ final class AudioInjector: ObservableObject {
                   let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             Task { @MainActor [weak self] in
-                guard let self, type == .ended else { return }
-                self.configureSessionIfNeeded()
-                if self.keepAliveRequested, let keep = self.keepAlivePlayer, !keep.isPlaying {
-                    keep.play()
-                }
-                if self.injectionEnabled {
-                    try? AVAudioSession.sharedInstance().setPreferredMicrophoneInjectionMode(.spokenAudio)
-                }
-                if self.isPlaying, let p = self.player, !p.isPlaying {
-                    p.play()
+                guard let self else { return }
+                switch type {
+                case .began:
+                    // 系统电话/其他音频接管：立刻抢回音频会话，否则 App 会被系统挂起（拨号界面在前台时接通也不会自动播放）
+                    self.beginRecovery()
+                case .ended:
+                    self.recovering = false
+                    self.recoveryTask?.cancel()
+                    self.recoveryTask = nil
+                    self.attemptResumeAudio()
+                    self.endRecoveryBackgroundTask()
+                @unknown default:
+                    break
                 }
             }
         }
+    }
+
+    // MARK: - 中断恢复
+
+    /// 被系统中断后尝试恢复音频：申请后台任务时间 + 每 0.4 秒重试一次（最多约 60 秒），直到保活/注入音频重新在播。
+    private func beginRecovery() {
+        guard keepAliveRequested || wantsInjectionPlayback || injectionEnabled else { return }
+        guard recoveryTask == nil else { return }
+        recovering = true
+        recoveryAttempts = 0
+        logEvent("音频被系统中断，正在恢复")
+        beginRecoveryBackgroundTask()
+        recoveryTask = Task { [weak self] in
+            await self?.recoveryLoop()
+        }
+    }
+
+    private func recoveryLoop() async {
+        while !Task.isCancelled && recovering && (keepAliveRequested || wantsInjectionPlayback) {
+            recoveryAttempts += 1
+            if attemptResumeAudio() {
+                recovering = false
+                logEvent("音频已恢复（第 \(recoveryAttempts) 次尝试）")
+                endRecoveryBackgroundTask()
+                break
+            }
+            if recoveryAttempts >= 150 {
+                recovering = false
+                logEvent("音频恢复未成功：\(playerState)")
+                endRecoveryBackgroundTask()
+                break
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+        recoveryTask = nil
+    }
+
+    private func beginRecoveryBackgroundTask() {
+        guard recoveryBgTask == .invalid else { return }
+        recoveryBgTask = UIApplication.shared.beginBackgroundTask(withName: "CallProbe.AudioRecover") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endRecoveryBackgroundTask()
+            }
+        }
+    }
+
+    private func endRecoveryBackgroundTask() {
+        guard recoveryBgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(recoveryBgTask)
+        recoveryBgTask = .invalid
+    }
+
+    /// 重新激活会话并按需续播保活 / 注入音频。返回是否已有音频在播放。
+    @discardableResult
+    private func attemptResumeAudio() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            sessionConfigured = true
+        } catch {
+            sessionConfigured = false
+            playerState = "session_error: \(error.localizedDescription)"
+            return false
+        }
+        if injectionEnabled {
+            try? session.setPreferredMicrophoneInjectionMode(.spokenAudio)
+        }
+
+        var resumed = false
+        if keepAliveRequested {
+            if keepAlivePlayer == nil { createKeepAlivePlayer() }
+            if let keep = keepAlivePlayer {
+                if !keep.isPlaying { keep.play() }
+                if keep.isPlaying { resumed = true }
+            }
+        }
+        if wantsInjectionPlayback, let url = injectionURL {
+            if player?.isPlaying != true {
+                startPlayer(at: url, label: injectionLabel ?? "内置默认")
+            }
+            if player?.isPlaying == true { resumed = true }
+        }
+        if resumed && !isPlaying && !wantsInjectionPlayback {
+            playerState = injectionEnabled ? "injection_active" : (keepAliveRequested ? "keepalive" : "idle")
+        }
+        return resumed
+    }
+
+    /// App 回到前台 / 队列恢复时调用：把被中断的会话、保活与注入音频重新拉起来。
+    func resumeIfNeeded() {
+        guard keepAliveRequested || wantsInjectionPlayback || injectionEnabled else { return }
+        attemptResumeAudio()
     }
 
     // MARK: - 注入开关
@@ -167,17 +288,7 @@ final class AudioInjector: ObservableObject {
     func startKeepAlive() {
         keepAliveRequested = true
         configureSessionIfNeeded()
-        if keepAlivePlayer == nil {
-            do {
-                let p = try AVAudioPlayer(data: Self.silentWAVData())
-                p.numberOfLoops = -1
-                p.volume = 1.0
-                p.prepareToPlay()
-                keepAlivePlayer = p
-            } catch {
-                playerState = "keepalive_error: \(error.localizedDescription)"
-            }
-        }
+        createKeepAlivePlayer()
         if let p = keepAlivePlayer, !p.isPlaying {
             p.play()
         }
@@ -186,9 +297,26 @@ final class AudioInjector: ObservableObject {
         }
     }
 
+    private func createKeepAlivePlayer() {
+        guard keepAlivePlayer == nil else { return }
+        do {
+            let p = try AVAudioPlayer(data: Self.silentWAVData())
+            p.numberOfLoops = -1
+            p.volume = 1.0
+            p.prepareToPlay()
+            keepAlivePlayer = p
+        } catch {
+            playerState = "keepalive_error: \(error.localizedDescription)"
+        }
+    }
+
     /// 队列停止时调用：结束静音保活；如注入也关闭则释放音频会话。
     func stopKeepAlive() {
         keepAliveRequested = false
+        recovering = false
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        endRecoveryBackgroundTask()
         keepAlivePlayer?.stop()
         keepAlivePlayer = nil
         if !injectionEnabled {
@@ -256,12 +384,29 @@ final class AudioInjector: ObservableObject {
         player?.stop()
         do {
             let audioPlayer = try AVAudioPlayer(contentsOf: url)
+            let delegate = InjectionPlayerDelegate()
+            delegate.onFinish = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.player === audioPlayer else { return }
+                    self.wantsInjectionPlayback = false
+                    self.injectionURL = nil
+                    self.injectionLabel = nil
+                    self.playingName = nil
+                    self.playerState = self.injectionEnabled ? "injection_active" : (self.keepAliveRequested ? "keepalive" : "idle")
+                    self.logEvent("注入音频播放结束")
+                }
+            }
+            audioPlayer.delegate = delegate
+            playerDelegate = delegate
             audioPlayer.prepareToPlay()
             guard audioPlayer.play() else {
                 playerState = "play_failed"
                 return
             }
             player = audioPlayer
+            wantsInjectionPlayback = true
+            injectionURL = url
+            injectionLabel = label
             playingName = label
             playerState = "playing"
         } catch {
@@ -272,6 +417,10 @@ final class AudioInjector: ObservableObject {
     func stopBundledAudio() {
         player?.stop()
         player = nil
+        playerDelegate = nil
+        wantsInjectionPlayback = false
+        injectionURL = nil
+        injectionLabel = nil
         playingName = nil
         playerState = injectionEnabled ? "injection_active" : (keepAliveRequested ? "keepalive" : "idle")
     }
@@ -280,5 +429,14 @@ final class AudioInjector: ObservableObject {
         stopBundledAudio()
         setInjection(false)
         stopKeepAlive()
+    }
+}
+
+/// AVAudioPlayer 播完回调（仅用于判断注入音频自然结束，避免被中断恢复逻辑误当成「需要续播」）。
+private final class InjectionPlayerDelegate: NSObject, AVAudioPlayerDelegate {
+    var onFinish: (() -> Void)?
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        onFinish?()
     }
 }
