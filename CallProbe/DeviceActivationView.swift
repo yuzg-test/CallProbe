@@ -12,6 +12,7 @@ struct DeviceActivationView: View {
     @State private var localError: String?
     @State private var showStatus = false
     @State private var showScanner = false
+    @FocusState private var codeFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -25,28 +26,57 @@ struct DeviceActivationView: View {
                     TextField("例如 CALL-XXXX-XXXX", text: $code)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(uiColor: .systemBackground))
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(
+                                    codeFocused ? Color.accentColor : Color.secondary.opacity(0.5),
+                                    lineWidth: codeFocused ? 1.5 : 1
+                                )
+                        }
+                        .focused($codeFocused)
                         .disabled(store.busy)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                        .listRowBackground(Color.clear)
                     Button {
                         showScanner = true
                     } label: {
                         Label("扫码激活", systemImage: "qrcode.viewfinder")
+                            .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                     .disabled(store.busy)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
                 Section {
                     Button {
                         submit()
                     } label: {
-                        if store.busy {
-                            HStack {
-                                ProgressView()
-                                Text("正在激活…")
+                        Group {
+                            if store.busy {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("正在激活…")
+                                }
+                            } else {
+                                Text("激活设备")
                             }
-                        } else {
-                            Text("激活设备")
                         }
+                        .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .disabled(store.busy || code.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
                 if let error = localError ?? store.lastActionError {
                     Section {
