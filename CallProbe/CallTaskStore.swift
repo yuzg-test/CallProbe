@@ -280,12 +280,15 @@ final class CallTaskStore: ObservableObject {
                 let ok = await refillCache()
                 if !ok {
                     if Task.isCancelled { break }
-                    guard standbyEnabled && !pausedByUser else {
+                    // 认证失效 / 设备停用：refillCache 已置 pausedByUser，停止队列
+                    if pausedByUser {
                         phase = .stopped
                         isRunning = false
                         return
                     }
-                    lastEvent = "待命中：暂无新号码或网络异常，\(Int(standbyRetrySeconds)) 秒后重试"
+                    // 无论待命还是手动开始，运行中都持续等待新任务（每 10 秒重试一次），直到用户手动停止
+                    lastEvent = "等待新任务：暂无号码或网络异常，\(Int(standbyRetrySeconds)) 秒后重试"
+                    returnToForegroundIfNeeded(reason: "等待新任务")
                     try? await Task.sleep(nanoseconds: UInt64(standbyRetrySeconds * 1_000_000_000))
                     continue
                 }
@@ -342,6 +345,10 @@ final class CallTaskStore: ObservableObject {
 
             // 3. 跟踪通话
             let outcome = await trackCall(itemId: item.id, phone: item.phone, observer: observer, baseline: baseline)
+
+            // 3.1 挂断后若仍停留在「快捷指令」/系统电话界面（本 App 在后台），把本 App 拉回前台：
+            // 前台状态下才能稳定领取新任务、播注入音频并继续拨下一个
+            returnToForegroundIfNeeded(reason: "通话结束")
 
             // 4. 停止注入（保活继续，保持 App 存活直到回传与下一次拨号）
             if injectedThisCall || autoInjectAudio {
@@ -547,7 +554,39 @@ final class CallTaskStore: ObservableObject {
         return await UIApplication.shared.open(url)
     }
 
-    /// 生成拨号 URL：tel: 或 shortcuts://run-shortcut
+    /// 挂断后/等待新任务时若 App 不在前台，尝试用自定义 URL scheme（callprobe://）把本 App 拉回前台。
+    /// 快捷指令拨号后系统会停留在「快捷指令」界面；回前台后队列才能继续领取新任务、播音频与拨号。
+    private func returnToForegroundIfNeeded(reason: String) {
+        guard UIApplication.shared.applicationState != .active else { return }
+        guard let url = URL(string: "callprobe://return") else { return }
+        addLog("尝试回到 App（\(reason)）")
+        let app = UIApplication.shared
+        let bg = app.beginBackgroundTask(withName: "CallProbe.ReturnToApp") {}
+        app.open(url, options: [:]) { ok in
+            Task { @MainActor [weak self] in
+                if !ok {
+                    self?.addLog("回到 App 失败：系统拒绝了后台跳转")
+                }
+                if bg != .invalid { app.endBackgroundTask(bg) }
+            }
+        }
+    }
+
+    /// 快捷指令 x-success / 自定义 URL 回到 App 时调用（仅记录日志；前台恢复由 scenePhase 处理）。
+    func handleOpenURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "callprobe" else { return }
+        switch url.host?.lowercased() ?? "" {
+        case "shortcut-return": addLog("快捷指令已返回本 App")
+        case "shortcut-cancel": addLog("快捷指令被取消，已返回本 App")
+        case "shortcut-error": addLog("快捷指令执行失败，已返回本 App")
+        default: break
+        }
+    }
+
+    /// 生成拨号 URL：tel: 或 shortcuts://x-callback-url/run-shortcut
+    ///
+    /// 快捷指令拨号带 x-success=callprobe://shortcut-return：
+    /// Dial 执行完（拨号/通话结束）后系统会自动打开本 App，不再停留在「快捷指令」界面。
     private static func dialURL(for phone: String, useShortcut: Bool) -> URL? {
         let cleaned = phone.filter { $0.isNumber || $0 == "+" }
         guard cleaned.range(of: #"^\+?[0-9]{3,15}$"#, options: .regularExpression) != nil else {
@@ -556,10 +595,14 @@ final class CallTaskStore: ObservableObject {
         if useShortcut {
             var components = URLComponents()
             components.scheme = "shortcuts"
-            components.host = "run-shortcut"
+            components.host = "x-callback-url"
+            components.path = "/run-shortcut"
             components.queryItems = [
                 URLQueryItem(name: "name", value: "Dial"),
-                URLQueryItem(name: "input", value: cleaned)
+                URLQueryItem(name: "input", value: cleaned),
+                URLQueryItem(name: "x-success", value: "callprobe://shortcut-return"),
+                URLQueryItem(name: "x-cancel", value: "callprobe://shortcut-cancel"),
+                URLQueryItem(name: "x-error", value: "callprobe://shortcut-error")
             ]
             return components.url
         }

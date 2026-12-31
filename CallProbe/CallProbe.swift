@@ -217,6 +217,9 @@ struct CallProbeApp: App {
                         sms.start()
                     }
                 }
+                .onOpenURL { url in
+                    queue.handleOpenURL(url)
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
