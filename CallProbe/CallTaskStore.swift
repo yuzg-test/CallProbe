@@ -288,7 +288,6 @@ final class CallTaskStore: ObservableObject {
                     }
                     // 无论待命还是手动开始，运行中都持续等待新任务（每 10 秒重试一次），直到用户手动停止
                     lastEvent = "等待新任务：暂无号码或网络异常，\(Int(standbyRetrySeconds)) 秒后重试"
-                    returnToForegroundIfNeeded(reason: "等待新任务")
                     try? await Task.sleep(nanoseconds: UInt64(standbyRetrySeconds * 1_000_000_000))
                     continue
                 }
@@ -346,9 +345,8 @@ final class CallTaskStore: ObservableObject {
             // 3. 跟踪通话
             let outcome = await trackCall(itemId: item.id, phone: item.phone, observer: observer, baseline: baseline)
 
-            // 3.1 挂断后若仍停留在「快捷指令」/系统电话界面（本 App 在后台），把本 App 拉回前台：
-            // 前台状态下才能稳定领取新任务、播注入音频并继续拨下一个
-            returnToForegroundIfNeeded(reason: "通话结束")
+            // 3.1 回到本 App 由快捷指令 x-success 完成（callprobe://shortcut-return），
+            // 这里不再自开 URL scheme，否则系统会弹「在 CallProbe 中打开？」确认框。
 
             // 4. 停止注入（保活继续，保持 App 存活直到回传与下一次拨号）
             if injectedThisCall || autoInjectAudio {
@@ -552,25 +550,6 @@ final class CallTaskStore: ObservableObject {
     private func openDial(phone: String) async -> Bool {
         guard let url = Self.dialURL(for: phone, useShortcut: useShortcutDial) else { return false }
         return await UIApplication.shared.open(url)
-    }
-
-    /// 挂断后/等待新任务时若 App 不在前台，尝试用自定义 URL scheme（callprobe://）把本 App 拉回前台。
-    /// 快捷指令拨号后系统会停留在「快捷指令」界面；回前台后队列才能继续领取新任务、播音频与拨号。
-    private func returnToForegroundIfNeeded(reason: String) {
-        // 只在确实处于后台时才尝试；.inactive（正在切回前台/系统弹层）时自开 URL 会弹「在 CallProbe 中打开？」确认框
-        guard UIApplication.shared.applicationState == .background else { return }
-        guard let url = URL(string: "callprobe://return") else { return }
-        addLog("尝试回到 App（\(reason)）")
-        let app = UIApplication.shared
-        let bg = app.beginBackgroundTask(withName: "CallProbe.ReturnToApp") {}
-        app.open(url, options: [:]) { ok in
-            Task { @MainActor [weak self] in
-                if !ok {
-                    self?.addLog("回到 App 失败：系统拒绝了后台跳转")
-                }
-                if bg != .invalid { app.endBackgroundTask(bg) }
-            }
-        }
     }
 
     /// 快捷指令 x-success / 自定义 URL 回到 App 时调用（仅记录日志；前台恢复由 scenePhase 处理）。
