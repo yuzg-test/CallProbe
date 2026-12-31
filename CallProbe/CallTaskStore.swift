@@ -557,7 +557,8 @@ final class CallTaskStore: ObservableObject {
     /// 挂断后/等待新任务时若 App 不在前台，尝试用自定义 URL scheme（callprobe://）把本 App 拉回前台。
     /// 快捷指令拨号后系统会停留在「快捷指令」界面；回前台后队列才能继续领取新任务、播音频与拨号。
     private func returnToForegroundIfNeeded(reason: String) {
-        guard UIApplication.shared.applicationState != .active else { return }
+        // 只在确实处于后台时才尝试；.inactive（正在切回前台/系统弹层）时自开 URL 会弹「在 CallProbe 中打开？」确认框
+        guard UIApplication.shared.applicationState == .background else { return }
         guard let url = URL(string: "callprobe://return") else { return }
         addLog("尝试回到 App（\(reason)）")
         let app = UIApplication.shared
