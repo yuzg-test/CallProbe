@@ -88,6 +88,8 @@ final class CallTaskStore: ObservableObject {
     private var cachedItems: [DeviceTaskItem] = []
     // 回传失败的待补报队列（持久化）
     private var pendingReports: [PendingCallReport] = []
+    // 防止补报与主循环并发重入
+    private var flushingPending = false
 
     // 参数
     private let maxCallDuration: TimeInterval = 600
@@ -207,6 +209,8 @@ final class CallTaskStore: ObservableObject {
         isRunning = true
         lastError = nil
         addLog(manual ? "开始自动外呼" : "待命模式：自动开始")
+        // 开启后台保活：队列运行期间保持 App 在后台存活，拨号后（系统电话界面在前台）也能继续跟踪通话、播放注入音频、回传结果
+        injector.startKeepAlive()
         runTask = Task { await runLoop() }
     }
 
@@ -220,6 +224,9 @@ final class CallTaskStore: ObservableObject {
         phase = .stopped
         currentItem = nil
         audioStatus = "default"
+        injector.stopBundledAudio()
+        injector.setInjection(false)
+        injector.stopKeepAlive()
     }
 
     /// 手动清理：停止队列并清空本地缓存号码与待上报结果（不撤回已上报数据；服务端未完成的号码租约到期后会重新分配）。
@@ -241,7 +248,13 @@ final class CallTaskStore: ObservableObject {
     private func runLoop() async {
         phase = .requesting
         defer {
-            if !isRunning { audioStatus = "default" }
+            // 队列真正退出（非手动停止路径，例如认证失败/无任务自动停止）时释放音频与保活
+            if !isRunning {
+                injector.stopBundledAudio()
+                injector.setInjection(false)
+                injector.stopKeepAlive()
+                audioStatus = "default"
+            }
         }
 
         while !Task.isCancelled {
@@ -276,6 +289,20 @@ final class CallTaskStore: ObservableObject {
             // 拨号前准备注入音频（下载失败不阻塞拨号）
             await prepareAudio()
 
+            // 拨号前先建好通话观察器并拍基线：必须在 openDial 之前拍，
+            // 否则系统已创建的新呼叫会被当成基线，导致整通漏检。
+            let observer = CXCallObserver()
+            let delegate = CallObserverDelegate()
+            callObserver = observer
+            observerDelegate = delegate
+            let baseline = Set(observer.calls.map { $0.uuid })
+
+            // 拨号前先开启注入偏好（会话已由 keepAlive 激活）；接通时会再确认一次
+            if autoInjectAudio {
+                injector.setInjection(true)
+                addLog("#\(item.seq) 注入模式已开启，等待接通")
+            }
+
             // 2. 拨号
             let opened = await openDial(phone: item.phone)
             if opened {
@@ -284,6 +311,9 @@ final class CallTaskStore: ObservableObject {
                 addLog("#\(item.seq) 调起拨号\(useShortcutDial ? "（快捷指令）" : "")")
             } else {
                 // 号码无效等：该条记 failed 并回传，继续下一条
+                callObserver = nil
+                observerDelegate = nil
+                if autoInjectAudio { injector.setInjection(false) }
                 lastError = "无法打开系统拨号"
                 addLog("#\(item.seq) 拨号调起失败，记失败")
                 let outcome = TrackOutcome(result: .failed, detail: "dial_open_failed", duration: 0)
@@ -298,17 +328,20 @@ final class CallTaskStore: ObservableObject {
             }
 
             // 3. 跟踪通话
-            let outcome = await trackCall(itemId: item.id, phone: item.phone)
+            let outcome = await trackCall(itemId: item.id, phone: item.phone, observer: observer, baseline: baseline)
 
-            // 4. 停止注入
-            if injectedThisCall {
+            // 4. 停止注入（保活继续，保持 App 存活直到回传与下一次拨号）
+            if injectedThisCall || autoInjectAudio {
                 injector.stopBundledAudio()
                 injector.setInjection(false)
-                injectedThisCall = false
-                addLog("#\(item.seq) 注入停止")
-            } else if autoInjectAudio {
-                injector.setInjection(false)
+                if injectedThisCall {
+                    injectedThisCall = false
+                    addLog("#\(item.seq) 注入停止")
+                }
             }
+
+            // 用户手动停止：不回传该通（避免把进行中的通话误报为 skipped），直接退出
+            if Task.isCancelled { break }
 
             // 5. 回传结果（失败则进待上报队列，不阻塞继续拨缓存里的号码）
             phase = .reporting
@@ -433,20 +466,30 @@ final class CallTaskStore: ObservableObject {
     /// 通话接通后播放注入音频：
     /// - 指定了音频文件：播放本地缓存文件；未就绪则跳过注入（不播内置，避免播错内容）。
     /// - 未指定：播放内置默认音频。
-    private func startInjectionIfNeeded(itemId: Int) {
-        if let name = injectionMp3Name, !name.isEmpty {
-            if let url = AudioLibrary.shared.cachedURL(name: name, sha256: injectionAudioSha256) {
-                injector.playAudio(fileURL: url, label: name)
-                injectedThisCall = true
-                addLog("#\(itemId) 自动注入：播放 \(name)")
-            } else {
-                addLog("#\(itemId) 音频未就绪，跳过注入")
+    /// 第一次未播起来时（刚接通能力尚未就绪）0.4 秒后重开注入再试一次。
+    private func startInjectionIfNeeded(itemId: Int) async {
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                injector.setInjection(true)
             }
-        } else {
-            injector.playBundledAudio()
-            injectedThisCall = true
-            addLog("#\(itemId) 自动注入：内置音频")
+            if let name = injectionMp3Name, !name.isEmpty {
+                guard let url = AudioLibrary.shared.cachedURL(name: name, sha256: injectionAudioSha256) else {
+                    addLog("#\(itemId) 音频未就绪，跳过注入")
+                    return
+                }
+                injector.playAudio(fileURL: url, label: name)
+            } else {
+                injector.playBundledAudio()
+            }
+            if injector.isPlaying {
+                injectedThisCall = true
+                let label = (injectionMp3Name?.isEmpty == false) ? (injectionMp3Name ?? "") : "内置音频"
+                addLog("#\(itemId) 自动注入：播放 \(label)" + (attempt > 0 ? "（重试后成功）" : ""))
+                return
+            }
         }
+        addLog("#\(itemId) 注入播放未开始：\(injector.playerState)")
     }
 
     // MARK: - 拨号
@@ -477,30 +520,23 @@ final class CallTaskStore: ObservableObject {
 
     // MARK: - 通话跟踪
 
-    private func trackCall(itemId: Int, phone: String) async -> TrackOutcome {
-        let observer = CXCallObserver()
-        let delegate = CallObserverDelegate()
-        callObserver = observer
-        observerDelegate = delegate
-
+    private func trackCall(itemId: Int, phone: String, observer: CXCallObserver, baseline: Set<UUID>) async -> TrackOutcome {
         let startTime = Date()
         var connectedAt: Date?
         var endedAt: Date?
         var finalResult: DeviceCallResult?
         var trackedId: UUID?
 
-        // 拨号前拍快照
-        let baseline = Set(observer.calls.map { $0.uuid })
-
-        // 自动注入：接通前等能力就绪
-        if autoInjectAudio {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            injector.setInjection(true)
-            addLog("#\(itemId) 注入模式已开启，等待接通")
+        func finish(_ result: DeviceCallResult, reason: String) {
+            endedAt = Date()
+            finalResult = result
+            let dur = Int(endedAt!.timeIntervalSince(connectedAt ?? startTime))
+            lastEvent = "\(reason)，\(dur) 秒"
+            addLog("#\(itemId) \(reason)：\(result.rawValue) \(dur)s")
         }
 
         while !Task.isCancelled {
-            // 锁定新通话
+            // 锁定新通话（基线是拨号前拍的，新出现的任何呼叫都算本次拨出）
             if trackedId == nil {
                 if let call = Self.callSignal(observer, baseline: baseline) {
                     trackedId = call.uuid
@@ -510,35 +546,40 @@ final class CallTaskStore: ObservableObject {
                         lastEvent = "已接通"
                         addLog("#\(itemId) 已接通")
                         if autoInjectAudio {
-                            startInjectionIfNeeded(itemId: itemId)
+                            if !injector.injectionEnabled { injector.setInjection(true) }
+                            await startInjectionIfNeeded(itemId: itemId)
                         }
+                    } else if call.hasEnded {
+                        finish(.unanswered, reason: "通话结束（未接通）")
+                        break
                     } else {
                         phase = .dialing
                         lastEvent = "检测到新通话，等待接通"
                         addLog("#\(itemId) 检测到新通话")
                     }
                 }
-            } else {
+            } else if let call = observer.calls.first(where: { $0.uuid == trackedId }) {
                 // 跟踪已锁定的通话
-                if let call = observer.calls.first(where: { $0.uuid == trackedId }) {
-                    if call.hasConnected && connectedAt == nil {
-                        connectedAt = Date()
-                        phase = .inCall
-                        lastEvent = "已接通"
-                        addLog("#\(itemId) 已接通")
-                        if autoInjectAudio {
-                            startInjectionIfNeeded(itemId: itemId)
-                        }
-                    }
-                    if call.hasEnded {
-                        endedAt = Date()
-                        let dur = endedAt!.timeIntervalSince(connectedAt ?? startTime)
-                        finalResult = connectedAt != nil ? .connected : .unanswered
-                        lastEvent = "通话结束，\(Int(dur)) 秒"
-                        addLog("#\(itemId) 通话结束：\(finalResult!.rawValue) \(Int(dur))s")
-                        break
+                if call.hasConnected && connectedAt == nil {
+                    connectedAt = Date()
+                    phase = .inCall
+                    lastEvent = "已接通"
+                    addLog("#\(itemId) 已接通")
+                    if autoInjectAudio {
+                        if !injector.injectionEnabled { injector.setInjection(true) }
+                        await startInjectionIfNeeded(itemId: itemId)
                     }
                 }
+                if call.hasEnded {
+                    finish(connectedAt != nil ? .connected : .unanswered,
+                           reason: connectedAt != nil ? "通话结束" : "通话未接通即结束")
+                    break
+                }
+            } else {
+                // 已锁定的通话已从系统通话列表移除（挂断后系统会很快清掉）→ 视为已结束，
+                // 否则会一直停在「通话中」直到最长通话时长。
+                finish(connectedAt != nil ? .connected : .unanswered, reason: "通话已结束")
+                break
             }
 
             // 75 秒未确认 → skipped
@@ -574,59 +615,105 @@ final class CallTaskStore: ObservableObject {
 
     // MARK: - 回传（失败入待上报队列）
 
-    /// 回传一条结果：成功直接返回；网络/服务器临时失败则存入待上报队列（不阻塞继续拨号）。
+    /// 单次回传请求：申请后台执行时间，保证系统电话界面在前台时请求也能完成。
+    private func reportWithBackgroundTime(itemId: Int, result: DeviceCallResult, durationSeconds: Int, note: String?, startedAt: Date) async throws {
+        let app = UIApplication.shared
+        let bg = app.beginBackgroundTask(withName: "CallProbe.CallReport") {}
+        defer {
+            if bg != .invalid { app.endBackgroundTask(bg) }
+        }
+        _ = try await api.report(
+            itemId: itemId,
+            result: result,
+            durationSeconds: durationSeconds,
+            note: note,
+            startedAt: startedAt
+        )
+    }
+
+    /// 回传一条结果：成功直接返回；网络/服务器临时失败先重试 2 次，仍失败则存入待上报队列（不阻塞继续拨号）。
     /// 返回 false 表示认证失效/设备停用等需要停止队列的情况。
     private func submitOrQueueReport(item: DeviceTaskItem, outcome: TrackOutcome) async -> Bool {
         let durationSec = Int(outcome.duration ?? 0)
-        do {
-            _ = try await api.report(
-                itemId: item.id,
-                result: outcome.result,
-                durationSeconds: durationSec,
-                note: outcome.detail,
-                startedAt: Date()
-            )
-            addLog("#\(item.seq) 结果已回传：\(outcome.result.rawValue)")
-            return true
-        } catch {
-            if let apiError = error as? APIError {
-                if apiError.isAuthFailure || apiError.isDeviceDisabled {
-                    lastError = apiError.message
-                    addLog("#\(item.seq) 回传失败（\(apiError.title)），队列停止")
-                    return false
+        let startedAt = Date()
+        var failureText: String?
+
+        for attempt in 1...3 {
+            do {
+                try await reportWithBackgroundTime(
+                    itemId: item.id,
+                    result: outcome.result,
+                    durationSeconds: durationSec,
+                    note: outcome.detail,
+                    startedAt: startedAt
+                )
+                addLog("#\(item.seq) 结果已回传：\(outcome.result.rawValue)" + (attempt > 1 ? "（第 \(attempt) 次尝试）" : ""))
+                lastError = nil
+                return true
+            } catch {
+                if let apiError = error as? APIError {
+                    if apiError.isAuthFailure || apiError.isDeviceDisabled {
+                        lastError = apiError.message
+                        addLog("#\(item.seq) 回传失败（\(apiError.title)），队列停止")
+                        return false
+                    }
+                    if case .server(let status, _, _) = apiError, status == 404 || status == 409 {
+                        // 号码已被回收 / 不属于当前设备：不可恢复，丢弃
+                        lastError = apiError.message
+                        addLog("#\(item.seq) 回传被拒（\(status)），已丢弃该结果")
+                        return true
+                    }
+                    failureText = apiError.message
+                } else {
+                    failureText = error.localizedDescription
                 }
-                if case .server(let status, _, _) = apiError, status == 404 || status == 409 {
-                    // 号码已被回收 / 不属于当前设备：不可恢复，丢弃
-                    lastError = apiError.message
-                    addLog("#\(item.seq) 回传被拒（\(status)），已丢弃该结果")
-                    return true
+                if Task.isCancelled { break }
+                if attempt < 3 {
+                    let delay = 1.5 * Double(attempt)
+                    addLog("#\(item.seq) 回传失败（\(failureText ?? "")），\(delay) 秒后重试（\(attempt)/3）")
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    if Task.isCancelled { break }
                 }
             }
-            let report = PendingCallReport(
-                itemId: item.id,
-                result: outcome.result.rawValue,
-                durationSeconds: durationSec,
-                note: outcome.detail,
-                startedAt: Date()
-            )
-            pendingReports.append(report)
-            persistPending()
-            lastError = (error as? APIError)?.message ?? error.localizedDescription
-            addLog("#\(item.seq) 回传失败，已存待上报（共 \(pendingReports.count) 条），继续拨号")
-            return true
         }
+
+        let report = PendingCallReport(
+            itemId: item.id,
+            result: outcome.result.rawValue,
+            durationSeconds: durationSec,
+            note: outcome.detail,
+            startedAt: startedAt
+        )
+        pendingReports.append(report)
+        persistPending()
+        lastError = failureText
+        addLog("#\(item.seq) 回传失败，已存待上报（共 \(pendingReports.count) 条），继续拨号")
+        return true
     }
 
-    /// 补报所有待上报结果；网络不通时保留，下次循环再试。
+    /// 供 App 回到前台等场景调用：队列未运行时也尝试补报待上报结果。
+    func flushPendingIfNeeded() {
+        guard !pendingReports.isEmpty, !flushingPending else { return }
+        Task { await flushPendingReports() }
+    }
+
+    /// 补报所有待上报结果；网络不通时保留，下次循环/回前台再试。
     private func flushPendingReports() async {
-        guard !pendingReports.isEmpty, !Task.isCancelled else { return }
+        guard !flushingPending, !pendingReports.isEmpty, !Task.isCancelled else { return }
+        flushingPending = true
+        defer { flushingPending = false }
+
         var remaining: [PendingCallReport] = []
         var index = 0
         while index < pendingReports.count {
+            if Task.isCancelled {
+                remaining.append(contentsOf: pendingReports[index...])
+                break
+            }
             let report = pendingReports[index]
             index += 1
             do {
-                _ = try await api.report(
+                try await reportWithBackgroundTime(
                     itemId: report.itemId,
                     result: DeviceCallResult(rawValue: report.result) ?? .failed,
                     durationSeconds: report.durationSeconds,
@@ -683,14 +770,9 @@ private final class CallObserverDelegate: NSObject, CXCallObserverDelegate {
 }
 
 extension CallTaskStore {
-    /// 加固版：从 observer 里找 baseline 之外的新通话。
-    /// 不再要求 count == 1，多通电话时也能锁定目标。
+    /// 从 observer 里找 baseline 之外的新通话（不要求已接通：拨出瞬间即锁定，后续再等接通/挂断）。
     static func callSignal(_ observer: CXCallObserver, baseline: Set<UUID>) -> CXCall? {
-        let calls = observer.calls
-        let newCall = calls.first(where: { !baseline.contains($0.uuid) })
-        guard let call = newCall,
-              (call.hasConnected || call.hasEnded) else { return nil }
-        return call
+        observer.calls.first(where: { !baseline.contains($0.uuid) })
     }
 }
 

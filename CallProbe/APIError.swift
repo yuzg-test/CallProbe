@@ -17,6 +17,8 @@ enum APIError: Error, Equatable {
     case validation(code: String?, message: String?, detail: String?)
     /// 无网络 / DNS 失败 / 连接被拒。
     case connection
+    /// 请求被系统取消或中断（App 切后台/被挂起等），可重试。
+    case cancelled
     /// 15 秒超时。
     case timeout
     /// 响应不是合法 JSON 或缺少字段。
@@ -27,6 +29,7 @@ enum APIError: Error, Equatable {
         case .server: return "服务器错误"
         case .validation: return "请求参数错误"
         case .connection: return "连接失败"
+        case .cancelled: return "请求被中断"
         case .timeout: return "请求超时"
         case .decoding: return "响应解析失败"
         }
@@ -46,6 +49,7 @@ enum APIError: Error, Equatable {
             if let detail, !detail.isEmpty { text += "（\(detail)）" }
             return text
         case .connection: return "无法连接服务器，请检查网络与服务器地址。"
+        case .cancelled: return "请求被系统中断（切到后台或被挂起），稍后自动重试。"
         case .timeout: return "服务器 \(Int(APIConfig.timeout)) 秒未响应。"
         case .decoding: return "服务器响应无法解析。"
         }

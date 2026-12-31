@@ -43,6 +43,9 @@ struct APIClient {
         } catch let error as URLError where error.code == .timedOut {
             log(method, path, status: "timeout", start: start)
             throw APIError.timeout
+        } catch let error as URLError where error.code == .cancelled {
+            log(method, path, status: "cancelled", start: start)
+            throw APIError.cancelled
         } catch {
             log(method, path, status: "connection(\(error.localizedDescription))", start: start)
             throw APIError.connection

@@ -223,6 +223,7 @@ struct CallProbeApp: App {
             case .active:
                 store.sceneDidBecomeActive()
                 queue.autoStartIfNeeded()
+                queue.flushPendingIfNeeded()
                 sms.start()
             case .inactive:
                 store.sceneDidResignActive(background: false)

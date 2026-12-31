@@ -32,6 +32,10 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>NSMicrophoneInjectionUsageDescription</key>
 	<string>Allow this test app to play a selected audio file into a call with your permission.</string>
 	<key>NSAppTransportSecurity</key>
