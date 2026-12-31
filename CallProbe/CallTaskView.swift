@@ -237,6 +237,13 @@ struct ShortcutListView: View {
 
     private let api = DeviceShortcutAPI()
 
+    /// 快捷指令「自动挂断」取等待秒数的地址（本机设备编号 + 回调令牌，令牌与短信上报相同）
+    private var hangupDelayURL: String {
+        let base = APIConfig.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let code = store.record?.deviceId ?? "<本机设备编号>"
+        return "\(base)/api/v1/devices/call-tasks/hangup-delay?deviceCode=\(code)&token=\(SmsInboundConfig.webhookToken)"
+    }
+
     struct ShortcutExportFile: Identifiable {
         let id = UUID()
         let url: URL
@@ -247,11 +254,28 @@ struct ShortcutListView: View {
             Section {
                 infoRow("本机设备编号", store.record?.deviceId ?? "—")
                 Text("本 App 已提供原生动作「短信上报」，无需再在快捷指令里拼接 URL、Token 或设备编号（上报时自动携带本机设备编号）：")
-                Text("1. 打开系统「快捷指令」App → 自动化 → + → 选「信息」（收到信息时）。\n2. 运行方式选「立即运行」；iOS 26 在自动化详情里打开「锁屏时允许运行」。\n3. 添加动作：搜索「短信上报」（CallProbe）→ 「号码」选快捷指令输入的「发件人」，「正文」选快捷指令输入的「内容」。\n4. 保存。收到短信后 App 会在后台直接上报，不需要打开本 App。")
+                Text("1. 打开系统「快捷指令」App → 自动化 → + → 选「信息」（收到信息时）。\n2. 运行方式选「立即运行」；iOS 26 在自动化详情里打开「锁屏时允许运行」。\n3. 添加动作：搜索「短信上报」（CallProbe）→ 「号码」选快捷指令输入的「发件人」，「正文」选快捷指令输入的「内容」，「收到时间」选「当前日期」（保证会话内按实际收到时间排序）。\n4. 保存。收到短信后 App 会在后台直接上报，不需要打开本 App。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } header: {
                 Text("收短信自动上报（推荐用 App 动作「短信上报」）")
+            }
+
+            Section {
+                Text("Dial 快捷指令改成「播完音频自动挂断」：在「致电」后加等待与断网动作（Wi‑Fi 通话断开 Wi‑Fi 即挂断）：")
+                Text("1. 致电 → 快捷指令输入（号码）\n2. 获取 URL 内容：下方「挂断等待地址」（GET，返回 JSON）\n3. 获取词典值：键填 delaySeconds\n4. 如果 delaySeconds 大于 0：\n   · 等待 delaySeconds 秒\n   · 设定飞行模式 → 打开\n   · 设定无线局域网 → 关闭\n   · 等待 2 秒\n   · 设定无线局域网 → 打开\n   · 设定飞行模式 → 关闭\n5. 结束（快捷指令完成后自动回到本 App）")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text("挂断等待地址")
+                    .font(.footnote.weight(.medium))
+                Text(hangupDelayURL)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            } header: {
+                Text("自动挂断（Dial 快捷指令）")
+            } footer: {
+                Text("地址返回「音频时长 + 3 秒」（音频时长由 App 下载缓存后上报后台）；任务未开启注入音频或没在拨号时会返回 0，此时不执行断网。断网瞬间网络会断 2 秒左右，回传自动重试补报。")
             }
 
             Section {

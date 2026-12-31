@@ -30,8 +30,16 @@ enum SmsInboundReporter {
         return nil
     }
 
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter
+    }()
+
     /// 直接 POST 线上/当前配置的入站接口；任何失败都转成可读字符串返回，不抛出、不阻塞。
-    static func report(phone: String, content: String) async -> String {
+    /// receivedAt 为手机侧收到短信的时间（可选；不传时后台按服务器入库时间排序）。
+    static func report(phone: String, content: String, receivedAt: Date? = nil) async -> String {
         let trimmedPhone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPhone.isEmpty else { return "上报失败：号码为空" }
@@ -43,11 +51,14 @@ enum SmsInboundReporter {
         request.timeoutInterval = SmsInboundConfig.requestTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(SmsInboundConfig.webhookToken, forHTTPHeaderField: "X-SMS-Token")
-        let body: [String: String] = [
+        var body: [String: String] = [
             "phone": trimmedPhone,
             "content": String(trimmedContent.prefix(1000)),
             "deviceCode": code,
         ]
+        if let receivedAt {
+            body["receivedAt"] = isoFormatter.string(from: receivedAt)
+        }
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else {
             return "上报失败：请求体生成失败"
         }
@@ -76,7 +87,7 @@ enum SmsInboundReporter {
 // MARK: - App Intent「短信上报」
 
 /// 在系统「快捷指令」中可搜索到的动作：短信上报（显示名「短信上报」）。
-/// 参数：号码、正文（均可接入快捷指令变量）。执行时自动读取本机 deviceCode 一并上报。
+/// 参数：号码、正文、收到时间（均可接入快捷指令变量，收到时间可空）。执行时自动读取本机 deviceCode 一并上报。
 struct ReportSMSIntent: AppIntent {
     static var title: LocalizedStringResource = "短信上报"
     static var description = IntentDescription("把收到的短信上报到后台（自动携带本机设备编号）。")
@@ -90,12 +101,20 @@ struct ReportSMSIntent: AppIntent {
     @Parameter(title: "正文")
     var content: String?
 
+    // 可选：手机收到短信的时间（快捷指令里接「当前日期」变量）；用于会话内按收到时间排序
+    @Parameter(title: "收到时间")
+    var receivedAt: Date?
+
     static var parameterSummary: some ParameterSummary {
-        Summary("上报短信 \(\.$phone) \(\.$content)")
+        Summary("上报短信 \(\.$phone) \(\.$content) 收到时间 \(\.$receivedAt)")
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let result = await SmsInboundReporter.report(phone: phone ?? "", content: content ?? "")
+        let result = await SmsInboundReporter.report(
+            phone: phone ?? "",
+            content: content ?? "",
+            receivedAt: receivedAt
+        )
         return .result(value: result)
     }
 }

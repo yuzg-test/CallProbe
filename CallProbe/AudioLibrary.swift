@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import AVFoundation
 
 /// 任务注入音频的本地缓存与下载（App 侧）。
 ///
@@ -96,6 +97,42 @@ final class AudioLibrary {
         } catch {
             print("[AudioLibrary] 下载异常 \(name)：\(error.localizedDescription)")
             return nil
+        }
+    }
+
+    // MARK: - 音频时长（供快捷指令自动挂断计算等待秒数）
+
+    /// 读取本地音频文件时长（秒）；失败返回 nil。
+    static func durationSeconds(of url: URL) async -> Double? {
+        let asset = AVURLAsset(url: url)
+        do {
+            let duration = try await asset.load(.duration)
+            let seconds = CMTimeGetSeconds(duration)
+            guard seconds.isFinite, seconds > 0.1 else { return nil }
+            return seconds
+        } catch {
+            return nil
+        }
+    }
+
+    /// 把音频时长上报给后台（POST /api/v1/devices/audios/{name}/duration，设备 Token）。
+    /// 失败静默忽略（下次准备音频时会再报），不阻塞拨号。
+    func reportDuration(name: String, durationSeconds: Double) async {
+        guard let token = DeviceKeychain.loadRecord()?.deviceToken, !token.isEmpty else { return }
+        guard let base = Self.audioURL(name: name)?.appendingPathComponent("duration") else { return }
+        var request = URLRequest(url: base)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["durationSeconds": durationSeconds])
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                print("[AudioLibrary] 上报音频时长失败 \(name)：HTTP \(http.statusCode)")
+            }
+        } catch {
+            print("[AudioLibrary] 上报音频时长异常 \(name)：\(error.localizedDescription)")
         }
     }
 

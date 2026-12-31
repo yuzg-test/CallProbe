@@ -62,6 +62,8 @@ final class CallTaskStore: ObservableObject {
     @Published private(set) var useShortcutDial: Bool = false
     @Published private(set) var injectionMp3Name: String?
     @Published private(set) var injectionAudioSha256: String?
+    /// 本次运行已上报时长的音频（name|sha），避免每通电话重复请求后台
+    private var reportedAudioKey: String?
     /// 注入音频准备状态：default（未指定，用内置）/ downloading / ready / failed
     @Published private(set) var audioStatus: String = "default"
 
@@ -464,21 +466,37 @@ final class CallTaskStore: ObservableObject {
             audioStatus = "default"
             return
         }
-        if AudioLibrary.shared.cachedURL(name: name, sha256: injectionAudioSha256) != nil {
+        if let cached = AudioLibrary.shared.cachedURL(name: name, sha256: injectionAudioSha256) {
             audioStatus = "ready"
             addLog("音频已缓存：\(name)")
+            await reportAudioDurationIfNeeded(name: name, url: cached)
             return
         }
         audioStatus = "downloading"
         addLog("开始下载音频：\(name)")
         let localURL = await AudioLibrary.shared.ensure(name: name, sha256: injectionAudioSha256)
-        if localURL != nil {
+        if let localURL {
             audioStatus = "ready"
             addLog("音频就绪：\(name)")
+            await reportAudioDurationIfNeeded(name: name, url: localURL)
         } else {
             audioStatus = "failed"
             addLog("音频下载失败：\(name)")
         }
+    }
+
+    /// 读取本地音频时长并上报后台（本次运行同一音频只报一次），供快捷指令取自动挂断等待秒数。
+    private func reportAudioDurationIfNeeded(name: String, url: URL) async {
+        let key = name + "|" + (injectionAudioSha256 ?? "")
+        if reportedAudioKey == key { return }
+        guard let seconds = await AudioLibrary.durationSeconds(of: url) else {
+            addLog("音频时长读取失败：\(name)")
+            return
+        }
+        reportedAudioKey = key
+        let rounded = (seconds * 100).rounded() / 100
+        await AudioLibrary.shared.reportDuration(name: name, durationSeconds: rounded)
+        addLog("音频时长已上报：\(String(format: "%.1f", seconds)) 秒（自动挂断等待 \(String(format: "%.1f", seconds + 3)) 秒）")
     }
 
     /// 通话接通后播放注入音频（后台重试，不阻塞通话状态跟踪）。

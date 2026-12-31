@@ -11,6 +11,7 @@ struct DeviceActivationView: View {
     @State private var code = ""
     @State private var localError: String?
     @State private var showStatus = false
+    @State private var showScanner = false
 
     var body: some View {
         NavigationStack {
@@ -25,6 +26,12 @@ struct DeviceActivationView: View {
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
                         .disabled(store.busy)
+                    Button {
+                        showScanner = true
+                    } label: {
+                        Label("扫码激活", systemImage: "qrcode.viewfinder")
+                    }
+                    .disabled(store.busy)
                 }
                 Section {
                     Button {
@@ -65,6 +72,11 @@ struct DeviceActivationView: View {
             }
             .navigationTitle("设备激活")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showScanner) {
+                QRScannerSheet { scanned in
+                    handleScanned(scanned)
+                }
+            }
         }
     }
 
@@ -86,6 +98,24 @@ struct DeviceActivationView: View {
             }
             // 成功后 stage 变为 .active，由 RootView 自动切换页面。
         }
+    }
+
+    /// 扫码结果归一化：去空白、转大写，二维码里若混有文字则提取 `CALL-XXXX-XXXX`。
+    static func normalizeScannedCode(_ raw: String) -> String {
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let range = upper.range(of: #"CALL-[A-Z0-9]{4}-[A-Z0-9]{4}"#, options: .regularExpression) {
+            return String(upper[range])
+        }
+        return upper
+    }
+
+    /// 扫到二维码后填入并直接提交激活（页面在 sheet 关闭后继续显示提交状态/错误）。
+    private func handleScanned(_ raw: String) {
+        let normalized = Self.normalizeScannedCode(raw)
+        guard !normalized.isEmpty else { return }
+        code = normalized
+        showScanner = false
+        submit()
     }
 }
 

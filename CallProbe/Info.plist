@@ -47,6 +47,8 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描注册码二维码完成设备激活。</string>
 	<key>NSMicrophoneInjectionUsageDescription</key>
 	<string>Allow this test app to play a selected audio file into a call with your permission.</string>
 	<key>NSAppTransportSecurity</key>
