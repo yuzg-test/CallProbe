@@ -324,10 +324,10 @@ struct ShortcutListView: View {
             Section {
                 DisclosureGroup("自动挂断（Dial 快捷指令步骤）") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Dial 快捷指令改成「播完音频自动挂断」：在「致电」后加等待与断网动作（Wi‑Fi 通话断开 Wi‑Fi 即挂断）：\n1. 致电 → 快捷指令输入（号码）\n2. 获取 URL 内容：下方「挂断等待地址」（GET，返回 JSON）\n3. 获取词典值：键填 delaySeconds\n4. 如果 delaySeconds 大于 0：\n   · 等待 delaySeconds 秒\n   · 设定飞行模式 → 打开\n   · 设定无线局域网 → 关闭\n   · 等待 2 秒\n   · 设定无线局域网 → 打开\n   · 设定飞行模式 → 关闭\n5. 结束（快捷指令完成后自动回到本 App）")
+                        Text("Dial 快捷指令改成「播完音频自动挂断」（Wi‑Fi 通话断开 Wi‑Fi 即挂断）：\n1. 获取挂断等待秒数：在动作搜索里选 CallProbe →「获取挂断等待秒数」（无需参数，自动带本机设备编号与令牌）\n2. 致电 → 快捷指令输入（号码）\n3. 如果「挂断等待秒数」大于 0：\n   · 等待「挂断等待秒数」秒\n   · 设定飞行模式 → 打开\n   · 设定无线局域网 → 关闭\n   · 等待 2 秒\n   · 设定无线局域网 → 打开\n   · 设定飞行模式 → 关闭\n4. 结束（快捷指令完成后自动回到本 App）")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
-                        Text("挂断等待地址")
+                        Text("备选：旧方式手动获取（升级 App 后直接用上面的动作即可）")
                             .font(.footnote.weight(.medium))
                         Text(hangupDelayURL)
                             .font(.caption.monospaced())
@@ -339,7 +339,7 @@ struct ShortcutListView: View {
             } header: {
                 Text("自动挂断说明")
             } footer: {
-                Text("地址返回「音频时长 + 3 秒」（音频时长在后台上传音频时解析，设备下载后也会上报校正）；任务未开启注入音频或没在拨号时返回 0，此时不执行断网。断网瞬间网络会断 2 秒左右，回传自动重试补报。")
+                Text("「获取挂断等待秒数」返回「音频时长 + 3 秒」（音频时长在后台上传音频时解析，设备下载后也会上报校正）；任务未开启注入音频或没在拨号时返回 0，此时不执行断网。断网瞬间网络会断 2 秒左右，回传自动重试补报。旧版 App 或动作未出现时，可用下方地址配「获取 URL 内容 → 获取词典值 delaySeconds」。")
             }
         }
         .listStyle(.insetGrouped)

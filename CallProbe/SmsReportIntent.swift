@@ -133,6 +133,58 @@ struct GetDeviceCodeIntent: AppIntent {
     }
 }
 
+// MARK: - App Intent「获取挂断等待秒数」（Dial 快捷指令用）
+
+/// 请求后台 `GET /api/v1/devices/call-tasks/hangup-delay`，取本机当前任务的自动挂断等待秒数。
+/// - 任务未开启注入音频 / 没有在拨的任务：后台返回 0（不挂断）。
+/// - 未激活：返回 0；请求失败：按兜底 30.5 秒（27.5 + 3），保证仍会尝试断网挂断。
+enum HangupDelayFetcher {
+    static let fallbackSeconds: Double = 30.5
+
+    static func fetch() async -> Double {
+        guard let code = SmsInboundReporter.deviceCode() else { return 0 }
+        var components = URLComponents(
+            url: APIConfig.baseURL.appendingPathComponent("api/v1/devices/call-tasks/hangup-delay"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [URLQueryItem(name: "deviceCode", value: code)]
+        guard let url = components?.url else { return fallbackSeconds }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = SmsInboundConfig.requestTimeout
+        request.setValue(SmsInboundConfig.webhookToken, forHTTPHeaderField: "X-SMS-Token")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = SmsInboundConfig.requestTimeout
+        configuration.timeoutIntervalForResource = SmsInboundConfig.requestTimeout + 3
+        configuration.waitsForConnectivity = false
+        let session = URLSession(configuration: configuration)
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let delay = object["delaySeconds"] as? NSNumber else {
+                return fallbackSeconds
+            }
+            return max(0, delay.doubleValue)
+        } catch {
+            return fallbackSeconds
+        }
+    }
+}
+
+/// 在系统「快捷指令」中可搜索到的动作：获取挂断等待秒数（输出数字，供「等待」动作使用）。
+/// 内置本机设备编号与令牌，Dial 快捷指令里无需再拼 URL / 取词典值。
+struct GetHangupDelayIntent: AppIntent {
+    static var title: LocalizedStringResource = "获取挂断等待秒数"
+    static var description = IntentDescription("返回本机当前任务的自动挂断等待秒数（音频时长 + 3 秒；任务未开启注入音频时为 0）。")
+    static var openAppWhenRun: Bool = false
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Double> {
+        let delay = await HangupDelayFetcher.fetch()
+        return .result(value: delay)
+    }
+}
+
 // MARK: - 快捷指令动作注册
 
 struct CallProbeShortcuts: AppShortcutsProvider {
@@ -153,6 +205,14 @@ struct CallProbeShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "获取设备编号",
             systemImageName: "iphone"
+        )
+        AppShortcut(
+            intent: GetHangupDelayIntent(),
+            phrases: [
+                "用\(.applicationName)获取挂断等待秒数",
+            ],
+            shortTitle: "获取挂断等待秒数",
+            systemImageName: "timer"
         )
     }
 
