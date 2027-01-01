@@ -63,6 +63,9 @@ enum APIError: Error, Equatable {
         }
     }
 
+    /// 后台返回的错误码（如 INVALID_CODE / UNAUTHORIZED / DEVICE_DISABLED）；本地网络类错误为 nil。
+    var errorCode: String? { code }
+
     /// 认证失效（token 不存在 / 被吊销），App 应停止后续后台请求并回激活页。
     var isAuthFailure: Bool {
         if case .server(401, _, _) = self { return true }

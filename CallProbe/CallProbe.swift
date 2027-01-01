@@ -31,33 +31,29 @@ final class CallLog: NSObject, ObservableObject, CXCallObserverDelegate {
     }
 }
 
-struct ContentView: View {
-    @StateObject private var log = CallLog()
-    @State private var number = ""
-    @FocusState private var numberFocused: Bool
-    @State private var error = ""
-    @State private var permission = "检查中"
-    @State private var callAudioAvailable = false
-    @State private var injectionEnabled = false
-    @State private var player: AVAudioPlayer?
-    @State private var isPlaying = false
+// MARK: - 通话观察与音频测试（诊断）
 
-    private func requestCall() {
-        numberFocused = false
-        let cleaned = number.filter { !$0.isWhitespace && $0 != "-" && $0 != "(" && $0 != ")" }
-        guard cleaned.range(of: #"^\+?[0-9]{3,15}$"#, options: .regularExpression) != nil,
-              let url = URL(string: "tel:" + cleaned) else {
-            error = "请输入有效的测试号码。"
-            return
-        }
-        error = ""
-        log.add("请求打开系统拨号")
-        UIApplication.shared.open(url) { success in
-            if !success { DispatchQueue.main.async { log.add("无法打开系统拨号") } }
-        }
+/// 通话音频测试状态：从原「通话观察测试」页抽出来，供「设置与调试」页与二级页共享
+/// （权限状态、通话可用性、注入开关、播放状态）。
+@MainActor
+final class CallAudioTestModel: ObservableObject {
+    @Published var permission: String = "检查中"
+    @Published var callAudioAvailable = false
+    @Published var injectionEnabled = false
+    @Published var isPlaying = false
+    @Published var error = ""
+
+    private var player: AVAudioPlayer?
+    private var availabilityTask: Task<Void, Never>?
+    /// 操作日志输出（由通话观察页的 CallLog 接管写入；未设置时丢弃）。
+    var logSink: ((String) -> Void)?
+
+    /// 系统「通话中添加音频」权限是否已授权（注入开关可用的前提）。
+    var isPermissionGranted: Bool {
+        AVAudioApplication.shared.microphoneInjectionPermission == .granted
     }
 
-    @MainActor private func refreshPermission() {
+    func refreshPermission() {
         switch AVAudioApplication.shared.microphoneInjectionPermission {
         case .granted: permission = "已授权"
         case .denied: permission = "已拒绝，请到系统设置检查"
@@ -67,26 +63,26 @@ struct ContentView: View {
         }
     }
 
-    @MainActor private func requestInjectionPermission() async {
+    func requestInjectionPermission() async {
         if AVAudioApplication.shared.microphoneInjectionPermission == .undetermined {
             _ = await AVAudioApplication.requestMicrophoneInjectionPermission()
         }
         refreshPermission()
     }
 
-    @MainActor private func setInjection(_ enabled: Bool) {
+    func setInjection(_ enabled: Bool) {
         do {
             try AVAudioSession.sharedInstance().setPreferredMicrophoneInjectionMode(enabled ? .spokenAudio : .none)
             injectionEnabled = enabled
             error = ""
-            log.add(enabled ? "已请求向通话添加 App 音频" : "已关闭通话音频添加")
+            logSink?(enabled ? "已请求向通话添加 App 音频" : "已关闭通话音频添加")
         } catch {
             injectionEnabled = false
             self.error = "无法启用通话音频：\(error.localizedDescription)"
         }
     }
 
-    @MainActor private func playBundledAudio() {
+    func playBundledAudio() {
         guard injectionEnabled else {
             error = "请先启用「允许 App 音频进入通话」。"
             return
@@ -105,96 +101,123 @@ struct ContentView: View {
             player = audioPlayer
             isPlaying = true
             error = ""
-            log.add("开始播放内置 MP3")
+            logSink?("开始播放内置 MP3")
         } catch {
             self.error = "音频播放失败：\(error.localizedDescription)"
         }
     }
 
-    @MainActor private func stopBundledAudio() {
+    func stopBundledAudio() {
         player?.stop()
         player = nil
         isPlaying = false
-        log.add("停止播放内置 MP3")
+        logSink?("停止播放内置 MP3")
     }
 
-    private func observeCallAudioAvailability() async {
-        for await notification in NotificationCenter.default.notifications(
-            named: AVAudioSession.microphoneInjectionCapabilitiesChangeNotification
-        ) {
-            let available = notification.userInfo?[AVAudioSessionMicrophoneInjectionIsAvailableKey] as? Bool ?? false
-            await MainActor.run { callAudioAvailable = available }
+    /// 观察系统「通话中添加音频」能力通知（可用通话出现/消失）。
+    func startObservingAvailability() {
+        guard availabilityTask == nil else { return }
+        availabilityTask = Task { [weak self] in
+            for await notification in NotificationCenter.default.notifications(
+                named: AVAudioSession.microphoneInjectionCapabilitiesChangeNotification
+            ) {
+                let available = notification.userInfo?[AVAudioSessionMicrophoneInjectionIsAvailableKey] as? Bool ?? false
+                await MainActor.run { self?.callAudioAvailable = available }
+            }
+        }
+    }
+}
+
+/// 通话观察与音频测试（二级诊断页，由「设置与调试」进入）：
+/// 单次测试拨号、通话音频注入开关与内置 MP3 播放、CXCallObserver 通话事件日志。
+struct CallAudioTestView: View {
+    @EnvironmentObject private var model: CallAudioTestModel
+    @StateObject private var log = CallLog()
+    @State private var number = ""
+    @FocusState private var numberFocused: Bool
+
+    private func requestCall() {
+        numberFocused = false
+        let cleaned = number.filter { !$0.isWhitespace && $0 != "-" && $0 != "(" && $0 != ")" }
+        guard cleaned.range(of: #"^\+?[0-9]{3,15}$"#, options: .regularExpression) != nil,
+              let url = URL(string: "tel:" + cleaned) else {
+            model.error = "请输入有效的测试号码。"
+            return
+        }
+        model.error = ""
+        log.add("请求打开系统拨号")
+        UIApplication.shared.open(url) { success in
+            if !success { DispatchQueue.main.async { log.add("无法打开系统拨号") } }
         }
     }
 
     var body: some View {
         List {
-                Section(header: Text("单次测试")) {
-                    Text("仅拨打本人控制或已获授权的号码。系统可能要求确认。")
-                    TextField("测试号码", text: $number)
-                        .keyboardType(.phonePad)
-                        .textContentType(.telephoneNumber)
-                        .focused($numberFocused)
-                    Button("请求系统拨号", action: requestCall)
+            Section(header: Text("单次测试")) {
+                Text("仅拨打本人控制或已获授权的号码。系统可能要求确认。")
+                TextField("测试号码", text: $number)
+                    .keyboardType(.phonePad)
+                    .textContentType(.telephoneNumber)
+                    .focused($numberFocused)
+                Button("请求系统拨号", action: requestCall)
+            }
+            Section(header: Text("通话音频测试")) {
+                Text("权限：\(model.permission)")
+                Text(model.callAudioAvailable ? "检测到可用通话" : "尚未检测到可用通话")
+                Button("检查并请求通话音频权限") {
+                    Task { await model.requestInjectionPermission() }
                 }
-                Section(header: Text("通话音频测试")) {
-                    Text("权限：\(permission)")
-                    Text(callAudioAvailable ? "检测到可用通话" : "尚未检测到可用通话")
-                    Button("检查并请求通话音频权限") {
-                        Task { await requestInjectionPermission() }
-                    }
-                    Toggle("允许 App 音频进入通话", isOn: Binding(
-                        get: { injectionEnabled },
-                        set: { setInjection($0) }
-                    ))
-                    .disabled(AVAudioApplication.shared.microphoneInjectionPermission != .granted)
-                    if isPlaying {
-                        Button("停止测试音频", action: stopBundledAudio)
-                    } else {
-                        Button("播放内置 MP3 给通话双方", action: playBundledAudio)
-                            .disabled(!injectionEnabled)
-                    }
-                    Text("先在设置 → 辅助功能 → 音频与视觉 → 通话中添加音频，打开允许开关。接通测试电话后，授权并启用，再播放。")
-                        .font(.footnote)
-                    if !error.isEmpty { Text(error).foregroundColor(.red) }
+                Toggle("允许 App 音频进入通话", isOn: Binding(
+                    get: { model.injectionEnabled },
+                    set: { model.setInjection($0) }
+                ))
+                .disabled(!model.isPermissionGranted)
+                if model.isPlaying {
+                    Button("停止测试音频", action: model.stopBundledAudio)
+                } else {
+                    Button("播放内置 MP3 给通话双方", action: model.playBundledAudio)
+                        .disabled(!model.injectionEnabled)
                 }
-                Section(header: Text("事件日志")) {
-                    Text("切换应用或锁屏时，iOS 可能暂停本 App，导致事件缺失。").font(.footnote)
-                    Button("清空日志", action: log.clear)
+                Text("先在设置 → 辅助功能 → 音频与视觉 → 通话中添加音频，打开允许开关。接通测试电话后，授权并启用，再播放。")
+                    .font(.footnote)
+                if !model.error.isEmpty { Text(model.error).foregroundStyle(.red) }
+            }
+            Section(header: Text("通话观察日志")) {
+                Text("切换应用或锁屏时，iOS 可能暂停本 App，导致事件缺失。").font(.footnote)
+                Button("清空日志", action: log.clear)
+                if log.entries.isEmpty {
+                    Text("暂无记录").foregroundStyle(.secondary)
+                } else {
                     ForEach(Array(log.entries.enumerated()), id: \.offset) { _, entry in
-                        Text(entry).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        Text(entry)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
                     }
                 }
             }
-            .navigationTitle("通话观察测试")
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    NavigationLink {
-                        CallTaskView()
-                    } label: {
-                        Image(systemName: "phone.arrow.up.right")
-                    }
-                    NavigationLink {
-                        ShortcutListView()
-                    } label: {
-                        Image(systemName: "link.circle")
-                    }
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { numberFocused = false }
-                }
+        }
+        .navigationTitle("通话观察与音频测试")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { numberFocused = false }
             }
+        }
         .scrollDismissesKeyboard(.interactively)
-        .task { await observeCallAudioAvailability() }
-        .onAppear { refreshPermission() }
+        .task {
+            model.startObservingAvailability()
+            let sink = log
+            model.logSink = { [weak sink] text in sink?.add(text) }
+        }
+        .onAppear { model.refreshPermission() }
     }
 }
 
 // MARK: - 应用入口（阶段 1 接入边界）
 //
-// 后台模块只在这里接入：RootView 按启动状态选择激活页 / 状态页 / 原主界面。
-// ContentView（拨号、通话观察、音频注入）保持原样，仅在工具栏加一个后台入口按钮。
+// 后台模块只在这里接入：RootView 按启动状态选择激活页 / 主 Tab 界面。
+// 「通话观察测试」收进「设置与调试」的二级诊断页，不再和主业务 Tab 平级。
 // 后台请求失败时现有通话功能不受影响：DeviceStore 独立于 CallLog / 音频流程。
 
 @main
@@ -202,6 +225,7 @@ struct CallProbeApp: App {
     @StateObject private var store = DeviceStore()
     @StateObject private var queue = CallTaskStore()
     @StateObject private var sms = SmsPollingService()
+    @StateObject private var audioTest = CallAudioTestModel()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -210,6 +234,7 @@ struct CallProbeApp: App {
                 .environmentObject(store)
                 .environmentObject(queue)
                 .environmentObject(sms)
+                .environmentObject(audioTest)
                 .task { await store.bootstrap() }
                 .onChange(of: store.stage) { _, newStage in
                     if newStage == .active {
@@ -241,7 +266,7 @@ struct CallProbeApp: App {
     }
 }
 
-/// 启动状态路由：loading → 判定占位；activationRequired → 激活页；其余 → 主界面（带状态入口）。
+/// 启动状态路由：loading → 判定占位；activationRequired → 激活页；其余 → 主 Tab（总览/外呼/短信/快捷指令/设置）。
 struct RootView: View {
     @EnvironmentObject private var store: DeviceStore
 
@@ -260,37 +285,7 @@ struct RootView: View {
         case .activationRequired:
             DeviceActivationView()
         case .active, .disabled:
-            HomeView()
+            MainTabView()
         }
-    }
-}
-
-/// 主界面：默认进入「设备状态」页；工具栏提供 自动外呼任务 / 快捷指令 / 通话观察测试 入口。
-/// 注意：状态页本身不主动拉起任何队列，避免一打开 App 就执行遗留任务。
-struct HomeView: View {
-    var body: some View {
-        NavigationView {
-            DeviceStatusView()
-                .toolbar {
-                    ToolbarItemGroup(placement: .navigationBarTrailing) {
-                        NavigationLink {
-                            CallTaskView()
-                        } label: {
-                            Image(systemName: "phone.arrow.up.right")
-                        }
-                        NavigationLink {
-                            ShortcutListView()
-                        } label: {
-                            Image(systemName: "link.circle")
-                        }
-                        NavigationLink {
-                            ContentView()
-                        } label: {
-                            Image(systemName: "waveform")
-                        }
-                    }
-                }
-        }
-        .navigationViewStyle(.stack)
     }
 }

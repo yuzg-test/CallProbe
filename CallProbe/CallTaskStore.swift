@@ -44,6 +44,8 @@ struct PendingCallReport: Codable, Equatable {
 final class CallTaskStore: ObservableObject {
     @Published private(set) var phase: CallPhase = .idle
     @Published private(set) var currentItem: DeviceTaskItem?
+    /// 当前任务号码总数（后台 next 响应返回；旧后台缺省 nil，界面只显示「第 N 个」）。
+    @Published private(set) var taskTotal: Int?
     @Published private(set) var lastEvent: String = "就绪"
     @Published private(set) var lastError: String?
 
@@ -412,6 +414,9 @@ final class CallTaskStore: ObservableObject {
                 return false
             }
             cachedItems = items
+            if let total = response.total, total > 0 {
+                taskTotal = total
+            }
             persistCache()
             addLog("领取 \(items.count) 条：\(items.first?.phone ?? "") 起（任务 \(items.first?.taskName ?? "")）")
             return true
@@ -870,26 +875,71 @@ extension CallTaskStore {
 
 // MARK: - 短信发送轮询（claim → SendSMS 快捷指令 → 回执）
 
+/// 本机最近一条短信发送记录（仅展示用，最多保留 5 条，存 UserDefaults）。
+struct RecentSmsSend: Codable, Identifiable, Equatable {
+    let id: String
+    let phone: String
+    let content: String
+    let sentAt: Date
+    let ok: Bool
+    let note: String?
+
+    /// 脱敏号码：保留前 3 后 4 位（不足 7 位原样返回）。
+    var maskedPhone: String {
+        let digits = phone.filter(\.isNumber)
+        guard digits.count >= 7 else { return phone }
+        return "\(digits.prefix(3))****\(digits.suffix(4))"
+    }
+}
+
 /// 前台轮询设备待发短信队列：每 5 秒 claim 一次，逐条调起 SendSMS 快捷指令发出并回执。
 /// 收短信由快捷指令自动化（收到信息 → POST /api/v1/sms/inbound）完成，不经过本服务。
 @MainActor
 final class SmsPollingService: ObservableObject {
+    /// 本机最多保留的最近发送记录条数
+    static let recentLimit = 5
     @Published private(set) var lastEvent: String = "未启动"
     @Published private(set) var totalSent: Int = 0
-    /// 是否自动领取并发送后台待发短信（默认开启，可在「快捷指令」页关闭）。
+    /// 是否自动领取并发送后台待发短信（默认开启，可在「短信」页关闭）。
     @Published private(set) var autoSendEnabled: Bool = true
+    /// 轮询循环当前是否在运行（前台且已开启自动发送）。
+    @Published private(set) var isActive: Bool = false
+    /// 本机最近发送记录（成功与失败，最多 recentLimit 条）。
+    @Published private(set) var recentSends: [RecentSmsSend] = []
 
     private let api = DeviceSmsAPI()
     private var loopTask: Task<Void, Never>?
-    private var active = false
     private let interval: TimeInterval = 5
     private static let autoSendKey = "sms.autoSendEnabled"
+    private static let recentKey = "sms.recentSends"
     /// 每次只领 1 条：调起 SendSMS 快捷指令会切到别的 App，多领的会积压在租约里，下次打开 App 又重复发。
     private let claimLimit = 1
 
     init() {
         if UserDefaults.standard.object(forKey: Self.autoSendKey) != nil {
             autoSendEnabled = UserDefaults.standard.bool(forKey: Self.autoSendKey)
+        }
+        if let data = UserDefaults.standard.data(forKey: Self.recentKey),
+           let saved = try? JSONDecoder().decode([RecentSmsSend].self, from: data) {
+            recentSends = Array(saved.prefix(Self.recentLimit))
+        }
+    }
+
+    private func recordSend(_ item: DeviceSmsItem, ok: Bool, note: String?) {
+        let entry = RecentSmsSend(
+            id: "\(item.id)-\(Date().timeIntervalSince1970)",
+            phone: item.phone,
+            content: item.content,
+            sentAt: Date(),
+            ok: ok,
+            note: note
+        )
+        recentSends.insert(entry, at: 0)
+        if recentSends.count > Self.recentLimit {
+            recentSends = Array(recentSends.prefix(Self.recentLimit))
+        }
+        if let data = try? JSONEncoder().encode(recentSends) {
+            UserDefaults.standard.set(data, forKey: Self.recentKey)
         }
     }
 
@@ -915,7 +965,7 @@ final class SmsPollingService: ObservableObject {
             lastEvent = "设备未激活"
             return
         }
-        active = true
+        isActive = true
         lastEvent = "短信发送轮询已启动"
         loopTask = Task { [weak self] in
             await self?.loop()
@@ -923,14 +973,14 @@ final class SmsPollingService: ObservableObject {
     }
 
     func stop() {
-        active = false
+        isActive = false
         loopTask?.cancel()
         loopTask = nil
         lastEvent = "已暂停（App 在后台）"
     }
 
     private func loop() async {
-        while !Task.isCancelled && active {
+        while !Task.isCancelled && isActive {
             await pollOnce()
             try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
         }
@@ -942,7 +992,7 @@ final class SmsPollingService: ObservableObject {
             if resp.items.isEmpty { return }
             lastEvent = "领取到 \(resp.items.count) 条待发短信"
             for item in resp.items {
-                if Task.isCancelled || !active { break }
+                if Task.isCancelled || !isActive { break }
                 await send(item)
             }
         } catch {
@@ -963,6 +1013,7 @@ final class SmsPollingService: ObservableObject {
            Date().timeIntervalSince(created) > staleSmsSeconds {
             await report(item: item, status: "failed", error: "超过 30 分钟未发送，已自动放弃")
             lastEvent = "自动放弃过期短信 → \(item.phone)"
+            recordSend(item, ok: false, note: "超过 30 分钟未发送，已自动放弃")
             return
         }
         let payload = ["phone": item.phone, "content": item.content]
@@ -977,6 +1028,7 @@ final class SmsPollingService: ObservableObject {
         ]
         guard let url = comps.url else {
             await report(item: item, status: "failed", error: "无法生成 SendSMS 链接")
+            recordSend(item, ok: false, note: "无法生成 SendSMS 链接")
             return
         }
         // 调起 SendSMS 会切到快捷指令 App，本 App 随即进入后台；
@@ -987,8 +1039,10 @@ final class SmsPollingService: ObservableObject {
             await report(item: item, status: "sent", error: nil)
             totalSent += 1
             lastEvent = "已调起 SendSMS 发送给 \(item.phone)"
+            recordSend(item, ok: true, note: nil)
         } else {
             await report(item: item, status: "failed", error: "无法打开 SendSMS 快捷指令")
+            recordSend(item, ok: false, note: "无法打开 SendSMS 快捷指令")
         }
         if bgTask != .invalid {
             UIApplication.shared.endBackgroundTask(bgTask)

@@ -84,6 +84,8 @@ final class DeviceStore: ObservableObject {
     /// 激活 / 手动刷新的忙碌标记与错误。
     @Published private(set) var busy = false
     @Published var lastActionError: String?
+    /// 最近一次激活失败的结构化信息（错误码 + 文案 + 下一步）；成功后清空。
+    @Published private(set) var activationFailure: ActivationFailure?
 
     private let api: DeviceAPI
     let heartbeat: DeviceHeartbeatService
@@ -116,18 +118,34 @@ final class DeviceStore: ObservableObject {
 
     // MARK: - 激活（阶段 2）
 
-    /// 提交注册码。返回 nil 表示成功；否则返回可读错误，页面保留输入与错误提示。
+    /// 激活失败的展示信息：错误码（后台返回码，本地错误为 nil）、标题、可读文案与下一步建议。
+    struct ActivationFailure: Equatable {
+        let code: String?
+        let title: String
+        let message: String
+        let nextStep: String
+    }
+
+    /// 提交注册码。返回 nil 表示成功；否则返回结构化失败信息，页面保留输入与错误提示。
     /// 调用方依赖 `busy` 防止重复提交（结果不确定时不自动重发，由用户决定）。
     @discardableResult
-    func activate(code: String) async -> String? {
+    func activate(code: String) async -> ActivationFailure? {
         busy = true
         lastActionError = nil
+        activationFailure = nil
         defer { busy = false }
         do {
             let response = try await api.activate(code: code)
             guard let newRecord = response.record else {
-                lastActionError = "激活响应缺少设备编号或凭证。"
-                return lastActionError
+                let failure = ActivationFailure(
+                    code: nil,
+                    title: "激活响应异常",
+                    message: "激活响应缺少设备编号或凭证。",
+                    nextStep: "稍后重试；仍失败请联系管理员确认设备是否已创建。"
+                )
+                activationFailure = failure
+                lastActionError = "\(failure.title)：\(failure.message)"
+                return failure
             }
             DeviceKeychain.saveRecord(newRecord)
             record = newRecord
@@ -136,12 +154,61 @@ final class DeviceStore: ObservableObject {
             stage = .active
             return nil
         } catch let error as APIError {
-            lastActionError = "\(error.title)：\(error.message)"
-            return lastActionError
+            let failure = Self.activationFailure(from: error)
+            activationFailure = failure
+            lastActionError = "\(failure.title)：\(failure.message)"
+            return failure
         } catch {
-            lastActionError = error.localizedDescription
-            return lastActionError
+            let failure = ActivationFailure(
+                code: nil,
+                title: "激活失败",
+                message: error.localizedDescription,
+                nextStep: "稍后重试；仍失败请联系管理员。"
+            )
+            activationFailure = failure
+            lastActionError = "\(failure.title)：\(failure.message)"
+            return failure
         }
+    }
+
+    /// 按错误类型映射错误码与「下一步」提示（超时、无效注册码等使用后台实际返回文案）。
+    private static func activationFailure(from error: APIError) -> ActivationFailure {
+        var code = error.errorCode
+        var message = error.message
+        let nextStep: String
+        switch error {
+        case .server(let status, let serverCode, let serverMessage):
+            if let serverMessage, !serverMessage.isEmpty {
+                message = serverMessage
+            } else {
+                message = "服务器返回错误（HTTP \(status)）"
+            }
+            if serverCode == "INVALID_CODE" || serverCode == "CODE_INVALID" || serverCode == "REG_CODE_INVALID" || status == 400 {
+                nextStep = "核对注册码是否完整，或联系管理员获取新的注册码。"
+            } else if serverCode == "DEVICE_DISABLED" || status == 403 {
+                nextStep = "联系管理员在后台启用该设备后再试。"
+            } else if status == 429 {
+                nextStep = "操作过于频繁，请稍等几分钟后重试。"
+            } else if status >= 500 {
+                nextStep = "服务器暂时异常，稍后重试；仍失败请联系管理员。"
+            } else {
+                nextStep = "稍后重试；仍失败请联系管理员。"
+            }
+        case .validation(let vCode, let vMessage, let detail):
+            code = vCode
+            if let vMessage, !vMessage.isEmpty { message = vMessage }
+            if let detail, !detail.isEmpty { message += "（\(detail)）" }
+            nextStep = "检查注册码格式（CALL-XXXX-XXXX）后重试。"
+        case .connection:
+            nextStep = "检查网络连接后重试。"
+        case .timeout:
+            nextStep = "网络较慢或服务器未响应，稍后重试。"
+        case .cancelled:
+            nextStep = "请求被系统中断，请重试。"
+        case .decoding:
+            nextStep = "稍后重试；仍失败请联系管理员。"
+        }
+        return ActivationFailure(code: code, title: error.title, message: message, nextStep: nextStep)
     }
 
     // MARK: - 设备信息（阶段 3/4）

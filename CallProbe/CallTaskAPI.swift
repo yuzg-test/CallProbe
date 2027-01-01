@@ -60,6 +60,8 @@ struct DeviceNextTaskResponse: Decodable {
     let items: [DeviceTaskItem]?
     let reason: String?
     let config: DeviceTaskConfig?
+    /// 当前任务号码总数（新版后台返回；旧版缺省 nil）
+    let total: Int?
 
     /// 本次领取到的全部号码（优先 items，其次兼容旧版单条 item）。
     var claimedItems: [DeviceTaskItem] {
